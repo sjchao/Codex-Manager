@@ -10,6 +10,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             super::string_param(req, "authToken"),
             super::string_param(req, "refreshToken"),
             super::i64_param(req, "tokenExpiresAt"),
+            super::string_param(req, "userAgent"),
         ).map(|id| serde_json::json!({"id": id}))),
         "sub2api/delete" => super::ok_or_error(delete_sub2api_account(super::str_param(req, "id").unwrap_or_default())),
         "sub2api/sync" => super::ok_or_error(sync_sub2api_account(super::str_param(req, "id").unwrap_or_default())),

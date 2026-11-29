@@ -665,6 +665,7 @@ export function normalizeSub2ApiAccount(item: unknown): Sub2ApiAccount | null {
     lastSyncAt: toNullableNumber(source.lastSyncAt ?? source.last_sync_at),
     lastSyncStatus: asString(source.lastSyncStatus ?? source.last_sync_status) || null,
     lastSyncError: asString(source.lastSyncError ?? source.last_sync_error) || null,
+    userAgent: asString(source.userAgent ?? source.user_agent) || null,
   };
 }
 

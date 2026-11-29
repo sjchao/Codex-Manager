@@ -154,6 +154,14 @@ fn call_json(builder: RequestBuilder) -> Result<Value, UsageHttpError> {
         .map_err(|err| UsageHttpError::Failed(format!("request failed: {err}")))?;
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED {
+        let message = response
+            .json::<Value>()
+            .ok()
+            .and_then(|payload| read_string(field(&payload, &["message", "msg", "error", "reason"])))
+            .unwrap_or_else(|| "unauthorized".to_string());
+        if super::sub2api::is_session_binding_mismatch(message.as_str()) {
+            return Err(UsageHttpError::Failed(format!("HTTP 401: {message}")));
+        }
         return Err(UsageHttpError::Unauthorized);
     }
     if !status.is_success() {
@@ -180,6 +188,14 @@ fn error_text(error: UsageHttpError) -> String {
     }
 }
 
+/// 面板开启会话 IP/UA 绑定时，所有携带面板 token 的请求都要带登录时的 User-Agent。
+fn with_user_agent(builder: RequestBuilder, user_agent: Option<&str>) -> RequestBuilder {
+    match user_agent.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(user_agent) => builder.header(reqwest::header::USER_AGENT, user_agent),
+        None => builder,
+    }
+}
+
 fn refresh_access_token(
     storage: &Storage,
     client: &Client,
@@ -188,6 +204,7 @@ fn refresh_access_token(
     auth_token: &mut String,
     refresh_token: &mut Option<String>,
     token_expires_at: &mut Option<i64>,
+    user_agent: Option<&str>,
 ) -> Result<(), String> {
     let refresh = refresh_token
         .as_deref()
@@ -195,7 +212,7 @@ fn refresh_access_token(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "Sub2API access token expired but refresh token is missing".to_string())?;
     let endpoint = format!("{origin}/api/v1/auth/refresh");
-    let payload = call_json(client.post(endpoint).json(&serde_json::json!({
+    let payload = call_json(with_user_agent(client.post(endpoint), user_agent).json(&serde_json::json!({
         "refresh_token": refresh,
     })))
     .map_err(error_text)?;
@@ -337,6 +354,7 @@ fn resolve_usage_api_key_id(
     auth_token: &mut String,
     refresh_token: &mut Option<String>,
     token_expires_at: &mut Option<i64>,
+    user_agent: Option<&str>,
 ) -> Option<i64> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
@@ -349,13 +367,16 @@ fn resolve_usage_api_key_id(
     let mut page = 1usize;
     while page <= SUB2API_KEYS_MAX_PAGES {
         let result = call_json(
-            client
-                .get(format!("{origin}/api/v1/keys"))
-                .bearer_auth(auth_token.as_str())
-                .query(&[
-                    ("page", page.to_string()),
-                    ("page_size", SUB2API_KEYS_PAGE_SIZE.to_string()),
-                ]),
+            with_user_agent(
+                client
+                    .get(format!("{origin}/api/v1/keys"))
+                    .bearer_auth(auth_token.as_str())
+                    .query(&[
+                        ("page", page.to_string()),
+                        ("page_size", SUB2API_KEYS_PAGE_SIZE.to_string()),
+                    ]),
+                user_agent,
+            ),
         );
         match result {
             Ok(payload) => {
@@ -378,6 +399,7 @@ fn resolve_usage_api_key_id(
                     auth_token,
                     refresh_token,
                     token_expires_at,
+                    user_agent,
                 ) {
                     log::warn!(
                         "event=sub2api_usage_key_lookup_failed aggregate_api_id={} err={}",
@@ -408,6 +430,7 @@ fn fetch_usage_page(
     start_date: &str,
     end_date: &str,
     api_key_id: Option<i64>,
+    user_agent: Option<&str>,
 ) -> Result<Value, UsageHttpError> {
     let mut query = vec![
         ("page", page.to_string()),
@@ -419,10 +442,13 @@ fn fetch_usage_page(
         query.push(("api_key_id", api_key_id.to_string()));
     }
     call_json(
-        client
-            .get(format!("{origin}/api/v1/usage"))
-            .bearer_auth(auth_token)
-            .query(&query),
+        with_user_agent(
+            client
+                .get(format!("{origin}/api/v1/usage"))
+                .bearer_auth(auth_token)
+                .query(&query),
+            user_agent,
+        ),
     )
 }
 
@@ -438,6 +464,7 @@ fn sync_request_usage(
     refresh_token: &mut Option<String>,
     token_expires_at: &mut Option<i64>,
     full_sync: bool,
+    user_agent: Option<&str>,
 ) -> Result<(), String> {
     let near_expiry = token_expires_at.is_some_and(|expires_at| {
         expires_at <= now_ts().saturating_add(SUB2API_TOKEN_REFRESH_AHEAD_SECS)
@@ -452,6 +479,7 @@ fn sync_request_usage(
             auth_token,
             refresh_token,
             token_expires_at,
+            user_agent,
         )?;
     }
 
@@ -466,6 +494,7 @@ fn sync_request_usage(
             auth_token,
             refresh_token,
             token_expires_at,
+            user_agent,
         )
     });
 
@@ -487,6 +516,7 @@ fn sync_request_usage(
         end_date.as_str(),
         api_key_id,
         full_sync,
+        user_agent,
     )
 }
 
@@ -504,6 +534,7 @@ fn sync_usage_pages(
     end_date: &str,
     api_key_id: Option<i64>,
     full_sync: bool,
+    user_agent: Option<&str>,
 ) -> Result<(), String> {
     let mut api_key_id = api_key_id;
     let max_pages = if full_sync { SUB2API_USAGE_MAX_PAGES } else { 1 };
@@ -518,6 +549,7 @@ fn sync_usage_pages(
             start_date,
             end_date,
             api_key_id,
+            user_agent,
         ) {
             Ok(payload) => payload,
             Err(UsageHttpError::Unauthorized) if !refreshed_after_401 => {
@@ -530,6 +562,7 @@ fn sync_usage_pages(
                     auth_token,
                     refresh_token,
                     token_expires_at,
+                    user_agent,
                 )?;
                 fetch_usage_page(
                     client,
@@ -539,6 +572,7 @@ fn sync_usage_pages(
                     start_date,
                     end_date,
                     api_key_id,
+                    user_agent,
                 )
                 .map_err(error_text)?
             }
@@ -558,6 +592,7 @@ fn sync_usage_pages(
                     start_date,
                     end_date,
                     api_key_id,
+                    user_agent,
                 )
                 .map_err(error_text)?
             }
@@ -612,6 +647,11 @@ fn sync_one_aggregate_api_usage(
         return Err("Sub2API usage sync only supports API key aggregate APIs".to_string());
     }
     let bound_account = api.sub2api_account_id.as_deref().and_then(|id| storage.find_sub2api_account_by_id(id).ok().flatten());
+    let user_agent = bound_account
+        .as_ref()
+        .and_then(|account| account.user_agent.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let credential = match bound_account.as_ref() {
         Some(account) => (account.auth_token.clone(), account.refresh_token.clone(), account.token_expires_at, UsageTokenOwner::Sub2ApiAccount(account.id.as_str())),
         None => {
@@ -632,7 +672,7 @@ fn sync_one_aggregate_api_usage(
             Some(api_key) if bound_account.is_none() => fetch_daily_usage(&client, origin.as_str(), api_key).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
             // 中文注释：面板的 /api/v1/usage/stats 不认 period=day，会退化成近 7 天口径；改取面板首页统计，
             // 它的 today_actual_cost/today_cost/today_requests 才是当日数据（账号汇总用的也是这个接口）。
-            _ => call_json(client.get(format!("{origin}/api/v1/usage/dashboard/stats")).bearer_auth(auth_token.as_str())).map_err(error_text).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
+            _ => call_json(with_user_agent(client.get(format!("{origin}/api/v1/usage/dashboard/stats")).bearer_auth(auth_token.as_str()), user_agent)).map_err(error_text).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
         }
     } else {
         Ok(())
@@ -648,6 +688,7 @@ fn sync_one_aggregate_api_usage(
         &mut refresh_token,
         &mut token_expires_at,
         full_sync,
+        user_agent,
     );
 
     match (daily_result, request_result) {

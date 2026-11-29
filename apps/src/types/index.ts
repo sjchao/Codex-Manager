@@ -147,6 +147,7 @@ export interface Sub2ApiAccount {
   lastSyncAt: number | null;
   lastSyncStatus: string | null;
   lastSyncError: string | null;
+  userAgent: string | null;
 }
 
 export interface QoderSettings {

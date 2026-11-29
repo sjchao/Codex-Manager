@@ -528,6 +528,7 @@ impl Storage {
                 auth_token TEXT NOT NULL,
                 refresh_token TEXT,
                 token_expires_at INTEGER,
+                user_agent TEXT,
                 account_name TEXT,
                 account_email TEXT,
                 balance REAL,
@@ -543,6 +544,7 @@ impl Storage {
             [],
         )?;
         self.ensure_sub2api_accounts_created_at_column()?;
+        self.ensure_sub2api_accounts_user_agent_column()?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sub2api_accounts_last_sync_at
              ON sub2api_accounts(last_sync_at DESC)",
@@ -583,12 +585,18 @@ impl Storage {
         Ok(())
     }
 
+    /// Sub2API 面板开启会话 IP/UA 绑定时，请求必须带上登录时的 User-Agent；
+    /// 旧库没有该列，启动时按需补齐。
+    pub(super) fn ensure_sub2api_accounts_user_agent_column(&self) -> Result<()> {
+        self.ensure_column("sub2api_accounts", "user_agent", "TEXT")
+    }
+
     pub fn list_sub2api_accounts(&self) -> Result<Vec<Sub2ApiAccount>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, base_url, auth_token, refresh_token, token_expires_at,
                     account_name, account_email, balance, today_actual_cost,
                     today_total_cost, today_request_count, created_at, updated_at,
-                    last_sync_at, last_sync_status, last_sync_error
+                    last_sync_at, last_sync_status, last_sync_error, user_agent
              FROM sub2api_accounts ORDER BY created_at ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -602,6 +610,7 @@ impl Storage {
                 today_request_count: row.get(10)?, created_at: row.get(11)?,
                 updated_at: row.get(12)?, last_sync_at: row.get(13)?,
                 last_sync_status: row.get(14)?, last_sync_error: row.get(15)?,
+                user_agent: row.get(16)?,
             });
         }
         Ok(items)
@@ -618,19 +627,21 @@ impl Storage {
         auth_token: &str,
         refresh_token: Option<&str>,
         token_expires_at: Option<i64>,
+        user_agent: Option<&str>,
     ) -> Result<()> {
         let now = now_ts();
         self.conn.execute(
-            "INSERT INTO sub2api_accounts (id, base_url, auth_token, refresh_token, token_expires_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+            "INSERT INTO sub2api_accounts (id, base_url, auth_token, refresh_token, token_expires_at, user_agent, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
              ON CONFLICT(id) DO UPDATE SET
                base_url = excluded.base_url,
                auth_token = CASE WHEN length(excluded.auth_token) > 0 THEN excluded.auth_token ELSE sub2api_accounts.auth_token END,
                refresh_token = CASE WHEN excluded.refresh_token IS NOT NULL THEN excluded.refresh_token ELSE sub2api_accounts.refresh_token END,
                token_expires_at = COALESCE(excluded.token_expires_at, sub2api_accounts.token_expires_at),
+               user_agent = COALESCE(excluded.user_agent, sub2api_accounts.user_agent),
                created_at = COALESCE(sub2api_accounts.created_at, excluded.created_at),
                updated_at = excluded.updated_at",
-            params![id, base_url, auth_token, refresh_token, token_expires_at, now],
+            params![id, base_url, auth_token, refresh_token, token_expires_at, user_agent, now],
         )?;
         Ok(())
     }
@@ -688,7 +699,7 @@ impl Storage {
             today_actual_cost: item.today_actual_cost, today_total_cost: item.today_total_cost,
             today_request_count: item.today_request_count, updated_at: item.updated_at,
             last_sync_at: item.last_sync_at, last_sync_status: item.last_sync_status,
-            last_sync_error: item.last_sync_error,
+            last_sync_error: item.last_sync_error, user_agent: item.user_agent,
         }).collect())
     }
 

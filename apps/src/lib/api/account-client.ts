@@ -607,15 +607,16 @@ export const accountClient = {
     const result = await invoke<unknown>("service_sub2api_list", withAddr());
     return normalizeSub2ApiAccountList(result);
   },
-  async createSub2Api(params: { baseUrl: string; authToken: string; refreshToken?: string | null; tokenExpiresAt?: number | null }) {
+  async createSub2Api(params: { baseUrl: string; authToken: string; refreshToken?: string | null; tokenExpiresAt?: number | null; userAgent?: string | null }) {
     const result = await invoke<unknown>("service_sub2api_create", withAddr({
       baseUrl: params.baseUrl, authToken: params.authToken, refreshToken: params.refreshToken || null,
       tokenExpiresAt: typeof params.tokenExpiresAt === "number" ? params.tokenExpiresAt : null,
+      userAgent: params.userAgent ?? null,
     }), { timeoutMs: 120_000, retries: 0 });
     return result;
   },
-  async updateSub2Api(id: string, params: { baseUrl: string; authToken?: string | null; refreshToken?: string | null; tokenExpiresAt?: number | null }) {
-    return invoke("service_sub2api_update", withAddr({ id, baseUrl: params.baseUrl, authToken: params.authToken || null, refreshToken: params.refreshToken || null, tokenExpiresAt: typeof params.tokenExpiresAt === "number" ? params.tokenExpiresAt : null }), { timeoutMs: 120_000, retries: 0 });
+  async updateSub2Api(id: string, params: { baseUrl: string; authToken?: string | null; refreshToken?: string | null; tokenExpiresAt?: number | null; userAgent?: string | null }) {
+    return invoke("service_sub2api_update", withAddr({ id, baseUrl: params.baseUrl, authToken: params.authToken || null, refreshToken: params.refreshToken || null, tokenExpiresAt: typeof params.tokenExpiresAt === "number" ? params.tokenExpiresAt : null, userAgent: params.userAgent ?? null }), { timeoutMs: 120_000, retries: 0 });
   },
   async deleteSub2Api(id: string) { return invoke("service_sub2api_delete", withAddr({ id })); },
   async syncSub2Api(id: string) { return invoke("service_sub2api_sync", withAddr({ id }), { timeoutMs: 120_000, retries: 0 }); },

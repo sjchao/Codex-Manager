@@ -2205,10 +2205,10 @@ fn sub2api_accounts_stay_ordered_by_created_at_after_sync() {
     let newer_id = format!("sub2api_{}_2", now);
 
     storage
-        .upsert_sub2api_account(&older_id, "https://old.example.com", "old-token", Some("old-refresh"), None)
+        .upsert_sub2api_account(&older_id, "https://old.example.com", "old-token", Some("old-refresh"), None, Some("TestAgent/1.0"))
         .expect("upsert older account");
     storage
-        .upsert_sub2api_account(&newer_id, "https://new.example.com", "new-token", Some("new-refresh"), None)
+        .upsert_sub2api_account(&newer_id, "https://new.example.com", "new-token", Some("new-refresh"), None, None)
         .expect("upsert newer account");
 
     // 中文注释：同步与刷新会更新 updated_at，列表顺序应保持不变。
@@ -2229,4 +2229,5 @@ fn sub2api_accounts_stay_ordered_by_created_at_after_sync() {
     assert_eq!(accounts[1].auth_token, "rotated-token");
     assert_eq!(accounts[1].refresh_token.as_deref(), Some("rotated-refresh"));
     assert_eq!(accounts[1].token_expires_at, Some(now + 7200));
+    assert_eq!(accounts[0].user_agent.as_deref(), Some("TestAgent/1.0"));
 }

@@ -53,6 +53,11 @@ pub(crate) fn jwt_expires_at(token: &str) -> Option<i64> {
 fn normalize_expires_at(value: i64) -> i64 {
     if value > 1_000_000_000_000 { value / 1_000 } else { value }
 }
+/// 面板会话 IP/UA 绑定失效时刷新也必然失败，且每次失败都会撤销整个会话家族，不能重试。
+pub(crate) fn is_session_binding_mismatch(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session_binding") || lower.contains("fingerprint")
+}
 fn successful(payload: &Value) -> bool {
     let object = payload.as_object();
     if matches!(object.and_then(|o| o.get("success")).and_then(Value::as_bool), Some(false)) {
@@ -69,14 +74,17 @@ fn request_json(_client: &Client, builder: reqwest::blocking::RequestBuilder) ->
     let response = builder.send().map_err(|e| format!("Sub2API 请求失败: {e}"))?;
     let status = response.status();
     let payload = response.json::<Value>().map_err(|e| format!("Sub2API 返回 JSON 无效: {e}"))?;
-    if status == StatusCode::UNAUTHORIZED { return Err("HTTP 401".to_string()); }
+    if status == StatusCode::UNAUTHORIZED {
+        let message = text(field(&payload, &["message", "msg", "error", "reason"])).unwrap_or_else(|| "unauthorized".to_string());
+        return Err(format!("HTTP 401: {message}"));
+    }
     if !status.is_success() { return Err(format!("Sub2API 返回 HTTP {}", status.as_u16())); }
     if !successful(&payload) { return Err(text(field(&payload, &["message", "msg", "error"])).unwrap_or_else(|| "Sub2API 返回业务错误".to_string())); }
     Ok(payload)
 }
 fn refresh(storage: &Storage, account: &mut Sub2ApiAccount, client: &Client, base: &str) -> Result<(), String> {
     let refresh_token = account.refresh_token.as_deref().filter(|v| !v.trim().is_empty()).ok_or_else(|| "缺少 refresh_token".to_string())?;
-    let payload = request_json(client, client.post(format!("{base}/api/v1/auth/refresh")).json(&serde_json::json!({"refresh_token": refresh_token})))?;
+    let payload = request_json(client, with_user_agent(client.post(format!("{base}/api/v1/auth/refresh")), account).json(&serde_json::json!({"refresh_token": refresh_token})))?;
     let body = data(&payload);
     let access = text(field(body, &["access_token", "accessToken"])).ok_or_else(|| "刷新响应缺少 access_token".to_string())?;
     let next_refresh = text(field(body, &["refresh_token", "refreshToken"]));
@@ -99,8 +107,15 @@ fn account_label(account: &Sub2ApiAccount) -> String {
 fn has_refresh_token(account: &Sub2ApiAccount) -> bool {
     account.refresh_token.as_deref().is_some_and(|value| !value.trim().is_empty())
 }
+/// 面板开启会话 IP/UA 绑定时，access/refresh 请求都需要带登录时的 User-Agent。
+fn with_user_agent(builder: reqwest::blocking::RequestBuilder, account: &Sub2ApiAccount) -> reqwest::blocking::RequestBuilder {
+    match account.user_agent.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(user_agent) => builder.header(reqwest::header::USER_AGENT, user_agent),
+        None => builder,
+    }
+}
 fn authorized(client: &Client, account: &mut Sub2ApiAccount, base: &str, path: &str) -> Result<Value, String> {
-    request_json(client, client.get(format!("{base}{path}")).bearer_auth(&account.auth_token))
+    request_json(client, with_user_agent(client.get(format!("{base}{path}")), account).bearer_auth(&account.auth_token))
 }
 /// 在过期前主动刷新；未记录过期时间但有 refresh_token 时先换一次新 token 以补全 expires_in。
 fn refresh_when_needed(storage: &Storage, account: &mut Sub2ApiAccount, client: &Client, base: &str) -> Result<(), String> {
@@ -117,7 +132,7 @@ fn sync_one(storage: &Storage, account: &mut Sub2ApiAccount) -> Result<(), Strin
     }
     let fetch = |account: &mut Sub2ApiAccount, path: &str| -> Result<Value, String> {
         match authorized(&client, account, &base, path) {
-            Err(error) if error == "HTTP 401" => {
+            Err(error) if error.starts_with("HTTP 401") && !is_session_binding_mismatch(&error) => {
                 refresh(storage, account, &client, &base)?;
                 authorized(&client, account, &base, path)
             }
@@ -168,10 +183,11 @@ pub(crate) fn list_sub2api_accounts() -> Result<Sub2ApiAccountListResult, String
         balance: item.balance, today_actual_cost: item.today_actual_cost, today_total_cost: item.today_total_cost,
         today_request_count: item.today_request_count, updated_at: item.updated_at, last_sync_at: item.last_sync_at,
         last_sync_status: item.last_sync_status, last_sync_error: item.last_sync_error,
+        user_agent: item.user_agent,
     }).collect();
     Ok(Sub2ApiAccountListResult { items })
 }
-pub(crate) fn save_sub2api_account(id: Option<String>, base_url: String, auth_token: Option<String>, refresh_token: Option<String>, token_expires_at: Option<i64>) -> Result<String, String> {
+pub(crate) fn save_sub2api_account(id: Option<String>, base_url: String, auth_token: Option<String>, refresh_token: Option<String>, token_expires_at: Option<i64>, user_agent: Option<String>) -> Result<String, String> {
     let base_url = base_url.trim().to_string();
     if base_url.is_empty() { return Err("Sub2API URL 不能为空".to_string()); }
     origin(&base_url)?;
@@ -185,7 +201,7 @@ pub(crate) fn save_sub2api_account(id: Option<String>, base_url: String, auth_to
         Some(value) => Some(normalize_expires_at(value)),
         None => jwt_expires_at(&effective_token).or_else(|| current.as_ref().and_then(|item| item.token_expires_at)),
     };
-    storage.upsert_sub2api_account(&account_id, &base_url, &token, refresh_token.as_deref().map(str::trim).filter(|v| !v.is_empty()), expires_at).map_err(|e| e.to_string())?;
+    storage.upsert_sub2api_account(&account_id, &base_url, &token, refresh_token.as_deref().map(str::trim).filter(|v| !v.is_empty()), expires_at, user_agent.as_deref().map(str::trim)).map_err(|e| e.to_string())?;
     let mut account = storage.find_sub2api_account_by_id(&account_id).map_err(|e| e.to_string())?.ok_or_else(|| "Sub2API 账号保存失败".to_string())?;
     match sync_one(&storage, &mut account) {
         Ok(()) => Ok(account_id),

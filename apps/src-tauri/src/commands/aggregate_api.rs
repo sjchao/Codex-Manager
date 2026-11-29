@@ -265,10 +265,11 @@ pub async fn service_sub2api_list(addr: Option<String>) -> Result<serde_json::Va
 pub async fn service_sub2api_create(
     addr: Option<String>, base_url: String, auth_token: String,
     refresh_token: Option<String>, token_expires_at: Option<i64>,
+    user_agent: Option<String>,
 ) -> Result<serde_json::Value, String> {
     rpc_call_in_background("sub2api/create", addr, Some(serde_json::json!({
         "baseUrl": base_url, "authToken": auth_token, "refreshToken": refresh_token,
-        "tokenExpiresAt": token_expires_at,
+        "tokenExpiresAt": token_expires_at, "userAgent": user_agent,
     }))).await
 }
 
@@ -276,10 +277,11 @@ pub async fn service_sub2api_create(
 pub async fn service_sub2api_update(
     addr: Option<String>, id: String, base_url: String, auth_token: Option<String>,
     refresh_token: Option<String>, token_expires_at: Option<i64>,
+    user_agent: Option<String>,
 ) -> Result<serde_json::Value, String> {
     rpc_call_in_background("sub2api/update", addr, Some(serde_json::json!({
         "id": id, "baseUrl": base_url, "authToken": auth_token, "refreshToken": refresh_token,
-        "tokenExpiresAt": token_expires_at,
+        "tokenExpiresAt": token_expires_at, "userAgent": user_agent,
     }))).await
 }
 

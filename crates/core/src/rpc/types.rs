@@ -461,6 +461,7 @@ pub struct Sub2ApiAccountSummary {
     pub last_sync_at: Option<i64>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -282,6 +282,7 @@ pub struct Sub2ApiAccount {
     pub auth_token: String,
     pub refresh_token: Option<String>,
     pub token_expires_at: Option<i64>,
+    pub user_agent: Option<String>,
     pub account_name: Option<String>,
     pub account_email: Option<String>,
     pub balance: Option<f64>,
@@ -300,6 +301,7 @@ pub struct Sub2ApiAccountSummary {
     pub id: String,
     pub base_url: String,
     pub token_expires_at: Option<i64>,
+    pub user_agent: Option<String>,
     pub account_name: Option<String>,
     pub account_email: Option<String>,
     pub balance: Option<f64>,
@@ -808,6 +810,11 @@ impl Storage {
             "066_qoder_shared_package",
             include_str!("../../migrations/066_qoder_shared_package.sql"),
             |s| s.ensure_qoder_shared_package_columns(),
+        )?;
+        self.apply_sql_or_compat_migration(
+            "067_sub2api_accounts_user_agent",
+            include_str!("../../migrations/067_sub2api_accounts_user_agent.sql"),
+            |s| s.ensure_sub2api_accounts_user_agent_column(),
         )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;

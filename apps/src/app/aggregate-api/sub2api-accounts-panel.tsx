@@ -56,6 +56,7 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
   const [authToken, setAuthToken] = useState("");
   const [refreshToken, setRefreshToken] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
+  const [userAgent, setUserAgent] = useState("");
   const [syncingIds, setSyncingIds] = useState<string[]>([]);
   const syncingRefCount = useRef<Record<string, number>>({});
   const initialSyncStartedRef = useRef(false);
@@ -92,6 +93,7 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
           authToken: authToken.trim() || null,
           refreshToken: refreshToken.trim() || null,
           tokenExpiresAt: expires,
+          userAgent: userAgent.trim(),
         });
       }
       if (!authToken.trim()) {
@@ -102,6 +104,7 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
         authToken: authToken.trim(),
         refreshToken: refreshToken.trim() || null,
         tokenExpiresAt: expires,
+        userAgent: userAgent.trim(),
       });
     },
     onSuccess: async () => {
@@ -192,6 +195,7 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
     setAuthToken("");
     setRefreshToken("");
     setExpiresAt("");
+    setUserAgent("");
     setOpen(true);
   };
 
@@ -201,6 +205,7 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
     setAuthToken("");
     setRefreshToken("");
     setExpiresAt("");
+    setUserAgent(account.userAgent ?? "");
     setOpen(true);
   };
 
@@ -421,6 +426,18 @@ export function Sub2ApiAccountsPanel({ enabled }: { enabled: boolean }) {
                 onChange={(event) => setExpiresAt(event.target.value)}
                 placeholder="Unix 秒时间戳，可选"
               />
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="sub2api-ua">User-Agent</Label>
+              <Input
+                id="sub2api-ua"
+                value={userAgent}
+                onChange={(event) => setUserAgent(event.target.value)}
+                placeholder="与登录面板时的浏览器 UA 保持一致"
+              />
+              <p className="text-xs text-muted-foreground">
+                面板开启会话 IP/UA 绑定时必填，需与签发 token 的浏览器 User-Agent 完全一致。
+              </p>
             </div>
           </div>
           <DialogFooter>
