@@ -24,7 +24,8 @@ const AGGREGATE_API_SELECT_SQL: &str = "SELECT
     last_test_error,
     sub2api_account_id,
     active_time_start,
-    active_time_end
+    active_time_end,
+    request_compression
  FROM aggregate_apis";
 
 impl Storage {
@@ -60,8 +61,9 @@ impl Storage {
                 last_test_error,
                 sub2api_account_id,
                 active_time_start,
-                active_time_end
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                active_time_end,
+                request_compression
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 &api.id,
                 &api.provider_type,
@@ -81,6 +83,7 @@ impl Storage {
                 &api.sub2api_account_id,
                 &api.active_time_start,
                 &api.active_time_end,
+                &api.request_compression,
             ],
         )?;
         Ok(())
@@ -267,6 +270,18 @@ impl Storage {
         self.conn.execute(
             "UPDATE aggregate_apis SET action = ?1, updated_at = ?2 WHERE id = ?3",
             (action, now_ts(), api_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn update_aggregate_api_request_compression(
+        &self,
+        api_id: &str,
+        request_compression: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE aggregate_apis SET request_compression = ?1, updated_at = ?2 WHERE id = ?3",
+            (request_compression, now_ts(), api_id),
         )?;
         Ok(())
     }
@@ -462,7 +477,8 @@ impl Storage {
                 last_test_error TEXT,
                 sub2api_account_id TEXT REFERENCES sub2api_accounts(id) ON DELETE SET NULL,
                 active_time_start TEXT,
-                active_time_end TEXT
+                active_time_end TEXT,
+                request_compression TEXT
             )",
             [],
         )?;
@@ -487,6 +503,7 @@ impl Storage {
             "TEXT REFERENCES sub2api_accounts(id) ON DELETE SET NULL",
         )?;
         self.ensure_aggregate_api_active_time_columns()?;
+        self.ensure_aggregate_api_request_compression_column()?;
         self.conn.execute(
             "UPDATE aggregate_apis
              SET provider_type = COALESCE(NULLIF(TRIM(provider_type), ''), 'codex')
@@ -518,6 +535,10 @@ impl Storage {
         self.ensure_column("aggregate_apis", "active_time_start", "TEXT")?;
         self.ensure_column("aggregate_apis", "active_time_end", "TEXT")?;
         Ok(())
+    }
+
+    pub(super) fn ensure_aggregate_api_request_compression_column(&self) -> Result<()> {
+        self.ensure_column("aggregate_apis", "request_compression", "TEXT")
     }
 
     pub(super) fn ensure_sub2api_accounts_table(&self) -> Result<()> {
@@ -952,6 +973,7 @@ fn map_aggregate_api_row(row: &Row<'_>) -> Result<AggregateApi> {
         sub2api_account_id: row.get(15)?,
         active_time_start: row.get(16)?,
         active_time_end: row.get(17)?,
+        request_compression: row.get(18)?,
     })
 }
 

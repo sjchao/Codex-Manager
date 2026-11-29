@@ -114,6 +114,7 @@ export interface AggregateApi {
   url: string;
   authType: string;
   authParams: Record<string, unknown> | null;
+  requestCompression: string;
   action: string | null;
   status: string;
   createdAt: number | null;

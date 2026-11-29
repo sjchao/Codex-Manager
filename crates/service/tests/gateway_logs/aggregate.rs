@@ -81,6 +81,7 @@ fn aggregate_upstream_request_forces_identity_accept_encoding() {
             url: format!("http://{upstream_addr}"),
             auth_type: "apikey".to_string(),
             auth_params_json: None,
+            request_compression: None,
             action: None,
             status: "active".to_string(),
             created_at: now_ts(),
@@ -123,5 +124,184 @@ fn aggregate_upstream_request_forces_identity_accept_encoding() {
         Some("identity"),
         "captured headers: {:?}",
         captured.headers
+    );
+}
+
+fn insert_compression_aggregate_api(
+    storage: &Storage,
+    api_id: &str,
+    upstream_addr: &str,
+    request_compression: Option<&str>,
+) {
+    storage
+        .insert_aggregate_api(&AggregateApi {
+            id: api_id.to_string(),
+            provider_type: "codex".to_string(),
+            supported_models: vec!["deepseek-flash".to_string()],
+            supplier_name: Some("compression-test".to_string()),
+            sort: 0,
+            url: format!("http://{upstream_addr}"),
+            auth_type: "apikey".to_string(),
+            auth_params_json: None,
+            request_compression: request_compression.map(str::to_string),
+            action: None,
+            status: "active".to_string(),
+            created_at: now_ts(),
+            updated_at: now_ts(),
+            last_test_at: None,
+            last_test_status: None,
+            last_test_error: None,
+            sub2api_account_id: None,
+            active_time_start: None,
+            active_time_end: None,
+        })
+        .expect("insert aggregate api");
+    storage
+        .upsert_aggregate_api_secret(api_id, "sk-compression-test")
+        .expect("insert aggregate api secret");
+}
+
+fn large_json_request_body() -> String {
+    let content = "x".repeat(70 * 1024);
+    format!(
+        r#"{{"model":"deepseek-flash","stream":false,"messages":[{{"role":"user","content":"{content}"}}]}}"#
+    )
+}
+
+fn chat_completion_response() -> String {
+    serde_json::json!({
+        "id": "chatcmpl-compression",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "deepseek-flash",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+    .to_string()
+}
+
+#[test]
+fn aggregate_upstream_request_compresses_large_body_with_gzip() {
+    let _lock = test_env_guard();
+    let dir = new_test_dir("codexmanager-aggregate-request-compression");
+    let db_path: PathBuf = dir.join("codexmanager.db");
+    let _guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+
+    let ok_body = chat_completion_response();
+    let (upstream_addr, captured_rx, upstream_join) =
+        start_mock_upstream_once_with_content_type(&ok_body, "application/json");
+
+    let storage = Storage::open(&db_path).expect("open db");
+    storage.init().expect("init schema");
+    insert_aggregate_platform_key(&storage, "gk_aggregate_compression", "pk_aggregate_compression");
+    insert_compression_aggregate_api(&storage, "agg-compression", &upstream_addr, Some("gzip"));
+
+    let server = TestServer::start();
+    let req_body = large_json_request_body();
+    let (status, body) = post_http_raw(
+        &server.addr,
+        "/v1/chat/completions",
+        &req_body,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer pk_aggregate_compression"),
+        ],
+    );
+
+    let captured = captured_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("captured upstream request");
+    let _ = upstream_join.join();
+
+    assert_eq!(status, 200, "response body: {body}");
+    assert_eq!(
+        captured.headers.get("content-encoding").map(String::as_str),
+        Some("gzip"),
+        "captured headers: {:?}",
+        captured.headers
+    );
+    let decompressed = decode_upstream_request_body(&captured);
+    assert_eq!(
+        String::from_utf8(decompressed).expect("decompressed utf8"),
+        req_body
+    );
+}
+
+#[test]
+fn aggregate_upstream_request_falls_back_to_plain_on_compression_rejection() {
+    let _lock = test_env_guard();
+    let dir = new_test_dir("codexmanager-aggregate-compression-fallback");
+    let db_path: PathBuf = dir.join("codexmanager.db");
+    let _guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+
+    let rejected_body = serde_json::json!({
+        "error": {
+            "message": "unsupported content encoding",
+            "type": "invalid_request_error"
+        }
+    })
+    .to_string();
+    let (upstream_addr, captured_rx, upstream_join) = start_mock_upstream_sequence(vec![
+        (400, rejected_body),
+        (200, chat_completion_response()),
+    ]);
+
+    let storage = Storage::open(&db_path).expect("open db");
+    storage.init().expect("init schema");
+    insert_aggregate_platform_key(
+        &storage,
+        "gk_aggregate_compression_fallback",
+        "pk_aggregate_compression_fallback",
+    );
+    insert_compression_aggregate_api(
+        &storage,
+        "agg-compression-fallback",
+        &upstream_addr,
+        Some("gzip"),
+    );
+
+    let server = TestServer::start();
+    let req_body = large_json_request_body();
+    let (status, body) = post_http_raw(
+        &server.addr,
+        "/v1/chat/completions",
+        &req_body,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer pk_aggregate_compression_fallback"),
+        ],
+    );
+
+    let first = captured_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("first upstream request");
+    let second = captured_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("second upstream request");
+    let _ = upstream_join.join();
+
+    assert_eq!(status, 200, "response body: {body}");
+    assert_eq!(
+        first.headers.get("content-encoding").map(String::as_str),
+        Some("gzip"),
+        "first headers: {:?}",
+        first.headers
+    );
+    assert!(
+        !second.headers.contains_key("content-encoding"),
+        "fallback must be plain, headers: {:?}",
+        second.headers
+    );
+    assert_eq!(
+        String::from_utf8(decode_upstream_request_body(&first)).expect("first utf8"),
+        req_body
+    );
+    assert_eq!(
+        String::from_utf8(decode_upstream_request_body(&second)).expect("second utf8"),
+        req_body
     );
 }

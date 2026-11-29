@@ -2520,6 +2520,7 @@ fn rpc_apikey_models_include_aggregate_api_models() {
                 url: "https://example.com/v1".to_string(),
                 auth_type: "apikey".to_string(),
                 auth_params_json: None,
+                request_compression: None,
                 action: None,
                 status: status.to_string(),
                 created_at: now,

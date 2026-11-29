@@ -263,6 +263,7 @@ pub struct AggregateApi {
     pub url: String,
     pub auth_type: String,
     pub auth_params_json: Option<String>,
+    pub request_compression: Option<String>,
     pub action: Option<String>,
     pub status: String,
     pub created_at: i64,
@@ -815,6 +816,11 @@ impl Storage {
             "067_sub2api_accounts_user_agent",
             include_str!("../../migrations/067_sub2api_accounts_user_agent.sql"),
             |s| s.ensure_sub2api_accounts_user_agent_column(),
+        )?;
+        self.apply_sql_or_compat_migration(
+            "068_aggregate_apis_request_compression",
+            include_str!("../../migrations/068_aggregate_apis_request_compression.sql"),
+            |s| s.ensure_aggregate_api_request_compression_column(),
         )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;

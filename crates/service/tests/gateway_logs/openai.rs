@@ -1877,6 +1877,7 @@ fn aggregate_api_models_return_the_enabled_supported_model_union() {
                 url: "https://example.com/v1".to_string(),
                 auth_type: "apikey".to_string(),
                 auth_params_json: None,
+                request_compression: None,
                 action: None,
                 status: status.to_string(),
                 created_at: now,

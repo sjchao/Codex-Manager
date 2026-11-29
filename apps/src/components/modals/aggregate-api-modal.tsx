@@ -99,6 +99,9 @@ export function AggregateApiModal({
   const [activeTimeEnabled, setActiveTimeEnabled] = useState(false);
   const [activeTimeStart, setActiveTimeStart] = useState("23:00");
   const [activeTimeEnd, setActiveTimeEnd] = useState("07:30");
+  const [requestCompression, setRequestCompression] = useState<
+    "off" | "gzip" | "zstd"
+  >("off");
   const [key, setKey] = useState("");
   const [sub2apiAccounts, setSub2apiAccounts] = useState<Sub2ApiAccount[]>([]);
   const [sub2apiAccountId, setSub2apiAccountId] = useState("");
@@ -179,6 +182,12 @@ export function AggregateApiModal({
     setActiveTimeEnabled(Boolean(nextActiveTimeStart && nextActiveTimeEnd));
     setActiveTimeStart(nextActiveTimeStart || "23:00");
     setActiveTimeEnd(nextActiveTimeEnd || "07:30");
+    setRequestCompression(
+      aggregateApi?.requestCompression === "gzip" ||
+        aggregateApi?.requestCompression === "zstd"
+        ? aggregateApi.requestCompression
+        : "off"
+    );
     setKey("");
     setUsername("");
     setPassword("");
@@ -362,6 +371,7 @@ export function AggregateApiModal({
           sub2apiAccountId: sub2apiAccountId || null,
           activeTimeStart: activeTimeEnabled ? activeTimeStart : "",
           activeTimeEnd: activeTimeEnabled ? activeTimeEnd : "",
+          requestCompression,
         });
         toast.success("聚合 API 已更新");
         await Promise.all([
@@ -390,6 +400,7 @@ export function AggregateApiModal({
         sub2apiAccountId: sub2apiAccountId || null,
         activeTimeStart: activeTimeEnabled ? activeTimeStart : "",
         activeTimeEnd: activeTimeEnabled ? activeTimeEnd : "",
+        requestCompression,
       });
       setGeneratedKey(result.key);
       toast.success("聚合 API 已创建");
@@ -667,6 +678,42 @@ export function AggregateApiModal({
                   </SelectContent>
                 </Select>
                 <p className="text-[11px] leading-4 text-muted-foreground">用量、余额和上游耗时将从所选 Sub2API 账户同步。</p>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="aggregate-api-request-compression">请求体压缩</Label>
+                <Select
+                  value={requestCompression}
+                  disabled={!isServiceReady}
+                  onValueChange={(value) => {
+                    setRequestCompression(
+                      value === "gzip" || value === "zstd" ? value : "off"
+                    );
+                  }}
+                >
+                  <SelectTrigger
+                    id="aggregate-api-request-compression"
+                    className="w-full"
+                  >
+                    <SelectValue>
+                      {(value) =>
+                        String(value || "") === "gzip"
+                          ? "gzip"
+                          : String(value || "") === "zstd"
+                            ? "zstd"
+                            : "关闭"
+                      }
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off">关闭</SelectItem>
+                    <SelectItem value="gzip">gzip</SelectItem>
+                    <SelectItem value="zstd">zstd</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  仅对大于 64KB 的请求体压缩；rayinai、xmapi 已验证支持，DeepSeek 不支持。上游拒绝压缩时自动回退明文重试。
+                </p>
               </div>
 
               <div className="grid gap-3 rounded-xl border border-border/60 bg-muted/20 p-3">

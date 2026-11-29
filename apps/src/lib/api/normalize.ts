@@ -604,6 +604,8 @@ export function normalizeAggregateApi(item: unknown): AggregateApi | null {
         : source.auth_params && typeof source.auth_params === "object"
           ? asObject(source.auth_params)
           : null,
+    requestCompression:
+      asString(source.requestCompression ?? source.request_compression) || "off",
     action:
       typeof source.action === "string"
         ? source.action

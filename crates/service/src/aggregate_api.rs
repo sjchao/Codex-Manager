@@ -25,6 +25,9 @@ pub(crate) const AGGREGATE_API_AUTH_APIKEY: &str = "apikey";
 pub(crate) const AGGREGATE_API_AUTH_USERPASS: &str = "userpass";
 pub(crate) const AGGREGATE_API_STATUS_ACTIVE: &str = "active";
 pub(crate) const AGGREGATE_API_STATUS_DISABLED: &str = "disabled";
+pub(crate) const AGGREGATE_API_REQUEST_COMPRESSION_OFF: &str = "off";
+pub(crate) const AGGREGATE_API_REQUEST_COMPRESSION_GZIP: &str = "gzip";
+pub(crate) const AGGREGATE_API_REQUEST_COMPRESSION_ZSTD: &str = "zstd";
 const AGGREGATE_API_CLAUDE_TEST_MODEL: &str = "claude-haiku-4-5-20251001";
 const AGGREGATE_API_TEST_TIMEOUT_SECS: u64 = 30;
 
@@ -124,6 +127,23 @@ fn normalize_auth_type(value: Option<String>) -> Result<String, String> {
             }
         }
         None => Ok(AGGREGATE_API_AUTH_APIKEY.to_string()),
+    }
+}
+
+fn normalize_request_compression(value: Option<String>) -> Result<String, String> {
+    match value {
+        Some(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "" | "off" | "none" | "disabled" => {
+                    Ok(AGGREGATE_API_REQUEST_COMPRESSION_OFF.to_string())
+                }
+                "gzip" => Ok(AGGREGATE_API_REQUEST_COMPRESSION_GZIP.to_string()),
+                "zstd" => Ok(AGGREGATE_API_REQUEST_COMPRESSION_ZSTD.to_string()),
+                other => Err(format!("unsupported aggregate api request compression: {other}")),
+            }
+        }
+        None => Ok(AGGREGATE_API_REQUEST_COMPRESSION_OFF.to_string()),
     }
 }
 
@@ -280,6 +300,7 @@ mod tests {
             url: "https://open.bigmodel.cn/api/anthropic".to_string(),
             auth_type: "apikey".to_string(),
             auth_params_json: None,
+            request_compression: None,
             action: action.map(str::to_string),
             status: "active".to_string(),
             created_at: 0,
@@ -1780,6 +1801,7 @@ pub(crate) fn list_aggregate_apis() -> Result<Vec<AggregateApiSummary>, String> 
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok()),
+            request_compression: item.request_compression,
             action: item.action,
             status: item.status,
             created_at: item.created_at,
@@ -1830,11 +1852,13 @@ pub(crate) fn create_aggregate_api(
     sub2api_account_id: Option<String>,
     active_time_start: Option<String>,
     active_time_end: Option<String>,
+    request_compression: Option<String>,
 ) -> Result<AggregateApiCreateResult, String> {
     let storage = open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let normalized_provider_type = normalize_provider_type(provider_type)?;
     let (active_time_start, active_time_end) =
         normalize_active_time_range(active_time_start, active_time_end)?;
+    let normalized_request_compression = normalize_request_compression(request_compression)?;
     let normalized_supported_models = normalize_supported_models(
         supported_models.unwrap_or_default().as_slice(),
     );
@@ -1887,6 +1911,7 @@ pub(crate) fn create_aggregate_api(
         auth_params_json: normalized_auth_params_json
             .map(|value| if value.is_empty() { None } else { Some(value) })
             .unwrap_or(None),
+        request_compression: Some(normalized_request_compression),
         action: normalized_action,
         status: AGGREGATE_API_STATUS_ACTIVE.to_string(),
         created_at,
@@ -1947,6 +1972,7 @@ pub(crate) fn update_aggregate_api(
     sub2api_account_id: Option<String>,
     active_time_start: Option<String>,
     active_time_end: Option<String>,
+    request_compression: Option<String>,
 ) -> Result<(), String> {
     if api_id.is_empty() {
         return Err("aggregate api id required".to_string());
@@ -2017,6 +2043,13 @@ pub(crate) fn update_aggregate_api(
         let (start, end) = normalize_active_time_range(active_time_start, active_time_end)?;
         storage
             .update_aggregate_api_active_time(api_id, start.as_deref(), end.as_deref())
+            .map_err(|err| err.to_string())?;
+    }
+
+    if request_compression.is_some() {
+        let normalized = normalize_request_compression(request_compression)?;
+        storage
+            .update_aggregate_api_request_compression(api_id, Some(normalized.as_str()))
             .map_err(|err| err.to_string())?;
     }
 

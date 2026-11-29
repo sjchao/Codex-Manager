@@ -120,6 +120,7 @@ interface AggregateApiPayload {
   authType?: string | null;
   authCustomEnabled?: boolean | null;
   authParams?: Record<string, unknown> | null;
+  requestCompression?: string | null;
   actionCustomEnabled?: boolean | null;
   action?: string | null;
   username?: string | null;
@@ -486,6 +487,7 @@ export const accountClient = {
             ? params.authCustomEnabled
             : null,
         authParams: params.authParams || null,
+        requestCompression: params.requestCompression || null,
         actionCustomEnabled:
           typeof params.actionCustomEnabled === "boolean"
             ? params.actionCustomEnabled
@@ -521,6 +523,7 @@ export const accountClient = {
             ? params.authCustomEnabled
             : null,
         authParams: params.authParams || null,
+        requestCompression: params.requestCompression || null,
         actionCustomEnabled:
           typeof params.actionCustomEnabled === "boolean"
             ? params.actionCustomEnabled

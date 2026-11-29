@@ -1,8 +1,11 @@
 use bytes::Bytes;
 use codexmanager_core::storage::{AggregateApi, Storage};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::io::Write;
 use std::time::Instant;
 use tiny_http::Request;
 
@@ -14,6 +17,35 @@ use crate::gateway::request_log::{AggregateApiAttemptFailure, RequestLogUsage};
 use crate::gateway::model_type::ModelType;
 
 const AGGREGATE_API_RETRY_ATTEMPTS_PER_CHANNEL: usize = 3;
+const AGGREGATE_API_REQUEST_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
+
+fn candidate_request_compression(candidate: &AggregateApi) -> Option<&'static str> {
+    let normalized = candidate
+        .request_compression
+        .as_deref()
+        .map(str::trim)
+        .map(|value| value.to_ascii_lowercase())?;
+    match normalized.as_str() {
+        "gzip" => Some("gzip"),
+        "zstd" => Some("zstd"),
+        _ => None,
+    }
+}
+
+fn compress_aggregate_request_body(body: &[u8], encoding: &str) -> Option<Bytes> {
+    match encoding {
+        "gzip" => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(body).ok()?;
+            let compressed = encoder.finish().ok()?;
+            Some(Bytes::from(compressed))
+        }
+        "zstd" => zstd::stream::encode_all(std::io::Cursor::new(body), 3)
+            .ok()
+            .map(Bytes::from),
+        _ => None,
+    }
+}
 
 fn should_retry_same_aggregate_candidate(status_code: u16) -> bool {
     !matches!(status_code, 403 | 409)
@@ -585,6 +617,7 @@ fn build_aggregate_api_request(
     method: &reqwest::Method,
     url: reqwest::Url,
     body: &Bytes,
+    content_encoding: Option<&str>,
     secret: &str,
     auth_config: &AggregateApiAuthConfig,
     injected_headers: &HashSet<String>,
@@ -621,6 +654,9 @@ fn build_aggregate_api_request(
         .header("x-request-id", trace_id)
         .header("x-client-request-id", trace_id)
         .header("accept-encoding", "identity");
+    if let Some(content_encoding) = content_encoding {
+        builder = builder.header(reqwest::header::CONTENT_ENCODING, content_encoding);
+    }
 
     let secret_trimmed = secret.trim();
     match auth_config {
@@ -826,6 +862,10 @@ pub(in super::super) fn proxy_aggregate_request(
     }
 
     let client = super::super::super::fresh_upstream_client();
+    let client_has_content_encoding = request
+        .headers()
+        .iter()
+        .any(|header| header.field.equiv("Content-Encoding"));
     let mut request = Some(request);
     let mut attempted_aggregate_api_ids = Vec::new();
     let mut aggregate_api_attempt_failures = Vec::new();
@@ -880,6 +920,36 @@ pub(in super::super) fn proxy_aggregate_request(
                 continue;
             }
         };
+
+        let compressed_body = if client_has_content_encoding
+            || body.len() < AGGREGATE_API_REQUEST_COMPRESSION_MIN_BYTES
+        {
+            None
+        } else {
+            candidate_request_compression(&candidate).and_then(|encoding| {
+                match compress_aggregate_request_body(body.as_ref(), encoding) {
+                    Some(compressed) => {
+                        log::info!(
+                            "event=aggregate_api_request_compressed candidate_id={} algorithm={} pre_bytes={} post_bytes={}",
+                            candidate.id,
+                            encoding,
+                            body.len(),
+                            compressed.len()
+                        );
+                        Some((compressed, encoding))
+                    }
+                    None => {
+                        log::warn!(
+                            "event=aggregate_api_request_compression_failed candidate_id={} algorithm={}",
+                            candidate.id,
+                            encoding
+                        );
+                        None
+                    }
+                }
+            })
+        };
+        let mut compression_disabled = false;
 
         let mut succeeded = false;
         let mut candidate_failure_status: Option<u16> = None;
@@ -977,12 +1047,20 @@ pub(in super::super) fn proxy_aggregate_request(
                 _ => {}
             }
 
+            let (sent_body, sent_content_encoding) =
+                match (&compressed_body, compression_disabled) {
+                    (Some((compressed, encoding)), false) => {
+                        (compressed.clone(), Some(*encoding))
+                    }
+                    _ => (body.clone(), None),
+                };
             let builder = build_aggregate_api_request(
                 &client,
                 request.as_ref().expect("request should still be available"),
                 method,
                 url.clone(),
-                body,
+                &sent_body,
+                sent_content_encoding,
                 secret.as_str(),
                 &auth_config,
                 &injected_headers,
@@ -996,9 +1074,9 @@ pub(in super::super) fn proxy_aggregate_request(
                 "aggregate_api",
                 dispatch.as_str(),
                 url.as_str(),
-                None,
+                sent_content_encoding,
                 body.as_ref(),
-                body.as_ref(),
+                sent_body.as_ref(),
             );
 
             let attempt_started_at = Instant::now();
@@ -1063,6 +1141,19 @@ pub(in super::super) fn proxy_aggregate_request(
                 last_failure_status = 502;
                 candidate_failure_status = Some(status_code);
                 candidate_failure_error = Some(message);
+                if sent_content_encoding.is_some()
+                    && matches!(status_code, 400 | 415 | 422)
+                    && attempt_idx < AGGREGATE_API_RETRY_ATTEMPTS_PER_CHANNEL
+                {
+                    compression_disabled = true;
+                    log::warn!(
+                        "event=aggregate_api_request_compression_fallback candidate_id={} status={} algorithm={}",
+                        candidate.id,
+                        status_code,
+                        sent_content_encoding.unwrap_or("-")
+                    );
+                    continue;
+                }
                 if should_retry_same_aggregate_candidate(status_code)
                     && attempt_idx < AGGREGATE_API_RETRY_ATTEMPTS_PER_CHANNEL
                 {
@@ -1321,6 +1412,7 @@ mod bridge_tests {
             url: format!("https://{id}.example.com"),
             auth_type: AGGREGATE_API_AUTH_APIKEY.to_string(),
             auth_params_json: None,
+            request_compression: None,
             action: None,
             status: "active".to_string(),
             created_at: sort,
@@ -1332,6 +1424,43 @@ mod bridge_tests {
             active_time_start: None,
             active_time_end: None,
         }
+    }
+
+    #[test]
+    fn compress_aggregate_request_body_round_trips() {
+        let mut raw = b"{\"input\":\"".to_vec();
+        raw.extend(std::iter::repeat(b'a').take(96 * 1024));
+        raw.extend_from_slice(b"\"}");
+        for encoding in ["gzip", "zstd"] {
+            let compressed = compress_aggregate_request_body(raw.as_slice(), encoding)
+                .unwrap_or_else(|| panic!("{encoding} compress"));
+            assert!(compressed.len() < raw.len(), "{encoding} should shrink");
+            let decompressed = match encoding {
+                "gzip" => {
+                    let mut out = Vec::new();
+                    std::io::Read::read_to_end(
+                        &mut flate2::read::GzDecoder::new(compressed.as_ref()),
+                        &mut out,
+                    )
+                    .expect("gzip decode");
+                    out
+                }
+                _ => zstd::stream::decode_all(compressed.as_ref()).expect("zstd decode"),
+            };
+            assert_eq!(decompressed, raw);
+        }
+    }
+
+    #[test]
+    fn candidate_request_compression_reads_config() {
+        let mut api = candidate("agg-compression", 0);
+        assert_eq!(candidate_request_compression(&api), None);
+        api.request_compression = Some(" GZIP ".to_string());
+        assert_eq!(candidate_request_compression(&api), Some("gzip"));
+        api.request_compression = Some("zstd".to_string());
+        assert_eq!(candidate_request_compression(&api), Some("zstd"));
+        api.request_compression = Some("off".to_string());
+        assert_eq!(candidate_request_compression(&api), None);
     }
 
     /// 函数 `ids`
@@ -1476,6 +1605,7 @@ mod tests {
             url: "https://open.bigmodel.cn/api/anthropic".to_string(),
             auth_type: "apikey".to_string(),
             auth_params_json: None,
+            request_compression: None,
             action: action.map(str::to_string),
             status: "active".to_string(),
             created_at: 0,

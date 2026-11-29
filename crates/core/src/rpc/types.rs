@@ -424,6 +424,7 @@ pub struct AggregateApiSummary {
     pub url: String,
     pub auth_type: String,
     pub auth_params: Option<serde_json::Value>,
+    pub request_compression: Option<String>,
     pub action: Option<String>,
     pub status: String,
     pub created_at: i64,

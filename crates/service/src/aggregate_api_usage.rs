@@ -969,6 +969,7 @@ mod tests {
                 url: "https://sub2api.example".to_string(),
                 auth_type: "apikey".to_string(),
                 auth_params_json: None,
+                request_compression: None,
                 action: None,
                 status: "active".to_string(),
                 created_at: 0,

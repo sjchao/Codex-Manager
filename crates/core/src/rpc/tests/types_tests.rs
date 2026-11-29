@@ -122,6 +122,7 @@ fn aggregate_api_summary_serialization_includes_supported_models() {
         url: "https://aggregate.example.com/v1".to_string(),
         auth_type: "apikey".to_string(),
         auth_params: None,
+        request_compression: None,
         action: None,
         status: "active".to_string(),
         created_at: 1,

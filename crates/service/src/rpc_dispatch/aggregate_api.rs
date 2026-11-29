@@ -59,6 +59,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let sub2api_account_id = super::string_param(req, "sub2apiAccountId");
             let active_time_start = super::string_param(req, "activeTimeStart");
             let active_time_end = super::string_param(req, "activeTimeEnd");
+            let request_compression = super::string_param(req, "requestCompression");
             super::value_or_error(create_aggregate_api(
                 url,
                 key,
@@ -76,6 +77,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 sub2api_account_id,
                 active_time_start,
                 active_time_end,
+                request_compression,
             ))
         }
         "aggregateApi/update" => {
@@ -100,6 +102,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let sub2api_account_id = super::string_param(req, "sub2apiAccountId");
             let active_time_start = super::string_param(req, "activeTimeStart");
             let active_time_end = super::string_param(req, "activeTimeEnd");
+            let request_compression = super::string_param(req, "requestCompression");
             super::ok_or_error(update_aggregate_api(
                 api_id,
                 url,
@@ -118,6 +121,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 sub2api_account_id,
                 active_time_start,
                 active_time_end,
+                request_compression,
             ))
         }
         "aggregateApi/readSecret" => {
