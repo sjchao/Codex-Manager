@@ -1,5 +1,6 @@
 use rusqlite::{params, Result, Row};
 use serde_json::{from_str, to_string};
+use std::collections::BTreeMap;
 
 use super::{
     now_ts, AggregateApi, AggregateApiDailyUsage, AggregateApiUsageCredential,
@@ -25,7 +26,8 @@ const AGGREGATE_API_SELECT_SQL: &str = "SELECT
     sub2api_account_id,
     active_time_start,
     active_time_end,
-    request_compression
+    request_compression,
+    model_mapping_json
  FROM aggregate_apis";
 
 impl Storage {
@@ -62,8 +64,9 @@ impl Storage {
                 sub2api_account_id,
                 active_time_start,
                 active_time_end,
-                request_compression
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                request_compression,
+                model_mapping_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 &api.id,
                 &api.provider_type,
@@ -84,6 +87,7 @@ impl Storage {
                 &api.active_time_start,
                 &api.active_time_end,
                 &api.request_compression,
+                serialize_model_mapping(&api.model_mapping),
             ],
         )?;
         Ok(())
@@ -286,6 +290,18 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_aggregate_api_model_mapping(
+        &self,
+        api_id: &str,
+        model_mapping: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE aggregate_apis SET model_mapping_json = ?1, updated_at = ?2 WHERE id = ?3",
+            (serialize_model_mapping(model_mapping), now_ts(), api_id),
+        )?;
+        Ok(())
+    }
+
     pub fn update_aggregate_api_status(&self, api_id: &str, status: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE aggregate_apis SET status = ?1, updated_at = ?2 WHERE id = ?3",
@@ -340,6 +356,10 @@ impl Storage {
         )?;
         self.conn.execute(
             "DELETE FROM aggregate_api_daily_usage WHERE aggregate_api_id = ?1",
+            [api_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM aggregate_api_credentials WHERE aggregate_api_id = ?1",
             [api_id],
         )?;
         self.conn.execute(
@@ -399,6 +419,71 @@ impl Storage {
         } else {
             Ok(None)
         }
+    }
+
+    /// 读取一个聚合 API 的全部密钥（按顺序轮询使用）；旧版单密钥表作为兜底。
+    pub fn list_aggregate_api_secrets(&self, api_id: &str) -> Result<Vec<String>> {
+        self.ensure_aggregate_api_credentials_table()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT secret_value FROM aggregate_api_credentials
+             WHERE aggregate_api_id = ?1
+             ORDER BY sort ASC, created_at ASC",
+        )?;
+        let mut rows = stmt.query([api_id])?;
+        let mut secrets = Vec::new();
+        while let Some(row) = rows.next()? {
+            let secret: String = row.get(0)?;
+            if !secret.trim().is_empty() {
+                secrets.push(secret);
+            }
+        }
+        if secrets.is_empty() {
+            if let Some(secret) = self.find_aggregate_api_secret_by_id(api_id)? {
+                secrets.push(secret);
+            }
+        }
+        Ok(secrets)
+    }
+
+    /// 覆盖式保存密钥列表；旧版单密钥表同步首个密钥以兼容旧读取路径。
+    pub fn replace_aggregate_api_secrets(
+        &self,
+        api_id: &str,
+        secrets: &[String],
+    ) -> Result<()> {
+        self.ensure_aggregate_api_credentials_table()?;
+        let now = now_ts();
+        self.conn.execute(
+            "DELETE FROM aggregate_api_credentials WHERE aggregate_api_id = ?1",
+            [api_id],
+        )?;
+        for (index, secret) in secrets.iter().enumerate() {
+            if secret.trim().is_empty() {
+                continue;
+            }
+            self.conn.execute(
+                "INSERT INTO aggregate_api_credentials (
+                    id, aggregate_api_id, sort, secret_value, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    format!("cred_{api_id}_{index}"),
+                    api_id,
+                    index as i64,
+                    secret,
+                    now
+                ],
+            )?;
+        }
+        match secrets.iter().find(|secret| !secret.trim().is_empty()) {
+            Some(first) => self.upsert_aggregate_api_secret(api_id, first)?,
+            None => {
+                self.conn.execute(
+                    "DELETE FROM aggregate_api_secrets WHERE aggregate_api_id = ?1",
+                    [api_id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// 函数 `update_aggregate_api_test_result`
@@ -478,7 +563,8 @@ impl Storage {
                 sub2api_account_id TEXT REFERENCES sub2api_accounts(id) ON DELETE SET NULL,
                 active_time_start TEXT,
                 active_time_end TEXT,
-                request_compression TEXT
+                request_compression TEXT,
+                model_mapping_json TEXT NOT NULL DEFAULT '{}'
             )",
             [],
         )?;
@@ -504,6 +590,7 @@ impl Storage {
         )?;
         self.ensure_aggregate_api_active_time_columns()?;
         self.ensure_aggregate_api_request_compression_column()?;
+        self.ensure_aggregate_api_model_mapping_column()?;
         self.conn.execute(
             "UPDATE aggregate_apis
              SET provider_type = COALESCE(NULLIF(TRIM(provider_type), ''), 'codex')
@@ -539,6 +626,14 @@ impl Storage {
 
     pub(super) fn ensure_aggregate_api_request_compression_column(&self) -> Result<()> {
         self.ensure_column("aggregate_apis", "request_compression", "TEXT")
+    }
+
+    pub(super) fn ensure_aggregate_api_model_mapping_column(&self) -> Result<()> {
+        self.ensure_column(
+            "aggregate_apis",
+            "model_mapping_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )
     }
 
     pub(super) fn ensure_sub2api_accounts_table(&self) -> Result<()> {
@@ -747,6 +842,41 @@ impl Storage {
         )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_aggregate_api_secrets_updated_at ON aggregate_api_secrets(updated_at)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn ensure_aggregate_api_credentials_table(&self) -> Result<()> {
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS aggregate_api_credentials (
+                id TEXT PRIMARY KEY,
+                aggregate_api_id TEXT NOT NULL REFERENCES aggregate_apis(id) ON DELETE CASCADE,
+                sort INTEGER NOT NULL DEFAULT 0,
+                secret_value TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_aggregate_api_credentials_api
+             ON aggregate_api_credentials(aggregate_api_id, sort, created_at)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// 把旧版单密钥表的数据一次性复制到多密钥表；迁移只执行一次，不会复活已删除的密钥。
+    pub(super) fn backfill_aggregate_api_credentials(&self) -> Result<()> {
+        self.ensure_aggregate_api_secrets_table()?;
+        self.ensure_aggregate_api_credentials_table()?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO aggregate_api_credentials (
+                id, aggregate_api_id, sort, secret_value, created_at, updated_at
+             )
+             SELECT 'cred_' || aggregate_api_id, aggregate_api_id, 0, secret_value, created_at, updated_at
+             FROM aggregate_api_secrets",
             [],
         )?;
         Ok(())
@@ -974,6 +1104,7 @@ fn map_aggregate_api_row(row: &Row<'_>) -> Result<AggregateApi> {
         active_time_start: row.get(16)?,
         active_time_end: row.get(17)?,
         request_compression: row.get(18)?,
+        model_mapping: parse_model_mapping(row.get::<_, Option<String>>(19)?),
     })
 }
 
@@ -1000,4 +1131,17 @@ fn parse_supported_models(value: &str) -> Vec<String> {
 
 fn serialize_supported_models(models: &[String]) -> String {
     to_string(&normalize_supported_models(models)).expect("serialize supported models")
+}
+
+fn parse_model_mapping(value: Option<String>) -> BTreeMap<String, String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| from_str::<BTreeMap<String, String>>(value).ok())
+        .unwrap_or_default()
+}
+
+fn serialize_model_mapping(mapping: &BTreeMap<String, String>) -> String {
+    to_string(mapping).expect("serialize model mapping")
 }

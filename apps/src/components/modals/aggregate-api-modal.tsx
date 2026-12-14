@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Clipboard, Database, RefreshCw, ShieldCheck } from "lucide-react";
+import { Clipboard, Database, Plus, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -44,6 +44,11 @@ const AGGREGATE_API_URL_PLACEHOLDERS: Record<string, string> = {
 const formatSub2apiAccountLabel = (account: Sub2ApiAccount) =>
   `${account.accountName || account.accountEmail || "未命名账户"} · ${account.baseUrl}`;
 
+const createApiKeyRow = () => ({
+  id: `key-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  value: "",
+});
+
 interface AggregateApiModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -75,6 +80,9 @@ export function AggregateApiModal({
   const [providerType, setProviderType] = useState("codex");
   const [supportedModels, setSupportedModels] = useState<string[]>([]);
   const [catalogModels, setCatalogModels] = useState<string[]>([]);
+  const [modelMappingRows, setModelMappingRows] = useState<
+    { key: string; upstream: string; exposed: string }[]
+  >([]);
   const [supplierName, setSupplierName] = useState("");
   const [sortDraft, setSortDraft] = useState("0");
   const [url, setUrl] = useState("");
@@ -102,7 +110,9 @@ export function AggregateApiModal({
   const [requestCompression, setRequestCompression] = useState<
     "off" | "gzip" | "zstd"
   >("off");
-  const [key, setKey] = useState("");
+  const [apiKeyRows, setApiKeyRows] = useState<{ id: string; value: string }[]>(
+    []
+  );
   const [sub2apiAccounts, setSub2apiAccounts] = useState<Sub2ApiAccount[]>([]);
   const [sub2apiAccountId, setSub2apiAccountId] = useState("");
   const [generatedKey, setGeneratedKey] = useState("");
@@ -128,6 +138,15 @@ export function AggregateApiModal({
     const nextSupportedModels = aggregateApi?.supportedModels || [];
     setSupportedModels(nextSupportedModels);
     setCatalogModels(nextSupportedModels);
+    setModelMappingRows(
+      Object.entries(aggregateApi?.modelMapping || {}).map(
+        ([upstream, exposed], index) => ({
+          key: `mapping-${index}-${upstream}`,
+          upstream,
+          exposed,
+        })
+      )
+    );
     setSupplierName(aggregateApi?.supplierName || "");
     setSortDraft(String(aggregateApi?.sort ?? defaultSort));
     setUrl(aggregateApi?.url || "");
@@ -188,13 +207,29 @@ export function AggregateApiModal({
         ? aggregateApi.requestCompression
         : "off"
     );
-    setKey("");
     setUsername("");
     setPassword("");
     setSub2apiAccountId(aggregateApi?.sub2apiAccountId || "");
     setGeneratedKey("");
+    setApiKeyRows([createApiKeyRow()]);
     if (open && isServiceReady) {
       void accountClient.listSub2Api().then(setSub2apiAccounts).catch(() => setSub2apiAccounts([]));
+      if (aggregateApi?.id && nextAuthType === "apikey") {
+        // 回填已保存的多个密钥，便于增删改；读取失败时保持空白行。
+        void accountClient
+          .readAggregateApiSecret(aggregateApi.id)
+          .then((secret) => {
+            const keys = String(secret.key || "")
+              .split("\n")
+              .map((value) => value.trim())
+              .filter(Boolean);
+            if (keys.length === 0) return;
+            setApiKeyRows(
+              keys.map((value, index) => ({ id: `loaded-key-${index}`, value }))
+            );
+          })
+          .catch(() => undefined);
+      }
     }
   }, [aggregateApi, defaultSort, open, isServiceReady]);
 
@@ -218,6 +253,97 @@ export function AggregateApiModal({
         ? mergeModels([...current, model])
         : current.filter((item) => item.toLowerCase() !== model.toLowerCase())
     );
+  };
+
+  const addModelMappingRow = () => {
+    setModelMappingRows((current) => [
+      ...current,
+      {
+        key: `mapping-${Date.now()}-${current.length}`,
+        upstream: "",
+        exposed: "",
+      },
+    ]);
+  };
+
+  const updateModelMappingRow = (
+    key: string,
+    field: "upstream" | "exposed",
+    value: string
+  ) => {
+    setModelMappingRows((current) =>
+      current.map((row) => (row.key === key ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const removeModelMappingRow = (key: string) => {
+    setModelMappingRows((current) => current.filter((row) => row.key !== key));
+  };
+
+  const validateModelMapping = (): string | null => {
+    const upstreams = new Set<string>();
+    const exposeds = new Set<string>();
+    for (const row of modelMappingRows) {
+      const upstream = row.upstream.trim();
+      const exposed = row.exposed.trim();
+      if (!upstream && !exposed) continue;
+      if (!upstream || !exposed) {
+        return "模型映射需要同时填写上游模型 ID 与对外模型名";
+      }
+      if (upstream.toLowerCase() === exposed.toLowerCase()) {
+        return `模型映射 ${upstream} 的上游 ID 与对外名相同，无需映射`;
+      }
+      const upstreamKey = upstream.toLowerCase();
+      if (upstreams.has(upstreamKey)) {
+        return `上游模型 ${upstream} 重复映射`;
+      }
+      const exposedKey = exposed.toLowerCase();
+      if (exposeds.has(exposedKey)) {
+        return `对外模型名 ${exposed} 被重复使用`;
+      }
+      upstreams.add(upstreamKey);
+      exposeds.add(exposedKey);
+    }
+    return null;
+  };
+
+  const buildModelMapping = (): Record<string, string> => {
+    const mapping: Record<string, string> = {};
+    for (const row of modelMappingRows) {
+      const upstream = row.upstream.trim();
+      const exposed = row.exposed.trim();
+      if (!upstream || !exposed) continue;
+      mapping[upstream] = exposed;
+    }
+    return mapping;
+  };
+
+  const addApiKeyRow = () => {
+    setApiKeyRows((current) => [...current, createApiKeyRow()]);
+  };
+
+  const updateApiKeyRow = (id: string, value: string) => {
+    setApiKeyRows((current) =>
+      current.map((row) => (row.id === id ? { ...row, value } : row))
+    );
+  };
+
+  const removeApiKeyRow = (id: string) => {
+    setApiKeyRows((current) =>
+      current.length <= 1 ? current : current.filter((row) => row.id !== id)
+    );
+  };
+
+  const collectApiKeys = (): string[] => {
+    const seen = new Set<string>();
+    const keys: string[] = [];
+    for (const row of apiKeyRows) {
+      const value = row.value.trim();
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      keys.push(value);
+    }
+    return keys;
   };
 
   const refreshModelCatalog = async () => {
@@ -278,9 +404,14 @@ export function AggregateApiModal({
       toast.error("顺序必须是数字");
       return;
     }
-    if (!aggregateApi?.id && !key.trim()) {
-      if (authType === "apikey") {
+    const apiKeys = collectApiKeys();
+    if (authType === "apikey") {
+      if (!aggregateApi?.id && apiKeys.length === 0) {
         toast.error("请输入聚合 API 密钥");
+        return;
+      }
+      if (aggregateApi?.id && apiKeys.length === 0) {
+        toast.error("请至少保留一个密钥");
         return;
       }
     }
@@ -297,7 +428,7 @@ export function AggregateApiModal({
       }
     }
     if (aggregateApi?.id && aggregateApi.authType !== authType) {
-      if (authType === "apikey" && !key.trim()) {
+      if (authType === "apikey" && apiKeys.length === 0) {
         toast.error("切换为 APIKey 认证时必须填写密钥");
         return;
       }
@@ -315,6 +446,11 @@ export function AggregateApiModal({
         toast.error("开始时间与结束时间不能相同");
         return;
       }
+    }
+    const modelMappingError = validateModelMapping();
+    if (modelMappingError) {
+      toast.error(modelMappingError);
+      return;
     }
 
     const authParams =
@@ -357,10 +493,12 @@ export function AggregateApiModal({
         await accountClient.updateAggregateApi(aggregateApi.id, {
           providerType,
           supportedModels,
+          modelMapping: buildModelMapping(),
           supplierName,
           sort: parsedSort,
           url,
-          key: authType === "apikey" ? key || null : null,
+          key: null,
+          keys: authType === "apikey" ? apiKeys : null,
           authType,
           authCustomEnabled,
           authParams,
@@ -386,10 +524,12 @@ export function AggregateApiModal({
       const result = await accountClient.createAggregateApi({
         providerType,
         supportedModels,
+        modelMapping: buildModelMapping(),
         supplierName,
         sort: parsedSort,
         url,
-        key: authType === "apikey" ? key : null,
+        key: null,
+        keys: authType === "apikey" ? apiKeys : null,
         authType,
         authCustomEnabled,
         authParams,
@@ -531,7 +671,7 @@ export function AggregateApiModal({
                       const next = value === "userpass" ? "userpass" : "apikey";
                       setAuthType(next);
                       setGeneratedKey("");
-                      setKey("");
+                      setApiKeyRows([createApiKeyRow()]);
                       setUsername("");
                       setPassword("");
                     }}
@@ -612,6 +752,78 @@ export function AggregateApiModal({
               </div>
 
               <div className="grid gap-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <Label>模型 ID 映射</Label>
+                    <p className="text-[11px] leading-4 text-muted-foreground">
+                      客户端用「对外模型名」请求，转发时自动替换为供应商的上游模型 ID（如
+                      deepseek41flash1017 → deepseek-flash）。
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 gap-1.5 px-2 text-xs"
+                    disabled={!isServiceReady}
+                    onClick={addModelMappingRow}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    添加映射
+                  </Button>
+                </div>
+                {modelMappingRows.length > 0 ? (
+                  <div className="grid gap-2">
+                    {modelMappingRows.map((row) => (
+                      <div key={row.key} className="flex items-center gap-2">
+                        <Input
+                          className="font-mono text-xs"
+                          placeholder="上游模型 ID，如 deepseek41flash1017"
+                          value={row.upstream}
+                          disabled={!isServiceReady}
+                          onChange={(event) =>
+                            updateModelMappingRow(
+                              row.key,
+                              "upstream",
+                              event.target.value
+                            )
+                          }
+                        />
+                        <span className="shrink-0 text-muted-foreground">→</span>
+                        <Input
+                          className="font-mono text-xs"
+                          placeholder="对外模型名，如 deepseek-flash"
+                          value={row.exposed}
+                          disabled={!isServiceReady}
+                          onChange={(event) =>
+                            updateModelMappingRow(
+                              row.key,
+                              "exposed",
+                              event.target.value
+                            )
+                          }
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive"
+                          disabled={!isServiceReady}
+                          onClick={() => removeModelMappingRow(row.key)}
+                        >
+                          <X className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-dashed border-border/60 px-3 py-2 text-xs text-muted-foreground">
+                    未配置映射，模型将按原 ID 转发
+                  </div>
+                )}
+              </div>
+
+              <div className="grid gap-2">
                 <Label htmlFor="aggregate-api-url">URL</Label>
                 <Input
                   id="aggregate-api-url"
@@ -626,15 +838,51 @@ export function AggregateApiModal({
 
               {authType === "apikey" ? (
                 <div className="grid gap-2">
-                  <Label htmlFor="aggregate-api-key">密钥</Label>
-                  <Input
-                    id="aggregate-api-key"
-                    type="password"
-                    placeholder={aggregateApi?.id ? "留空则保持原值" : "请输入密钥"}
-                    value={key}
-                    disabled={!isServiceReady}
-                    onChange={(event) => setKey(event.target.value)}
-                  />
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <Label htmlFor="aggregate-api-key">密钥</Label>
+                      <p className="text-[11px] leading-4 text-muted-foreground">
+                        可配置多个密钥，实际请求时按顺序轮询使用。
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-8 gap-1.5 px-2 text-xs"
+                      disabled={!isServiceReady}
+                      onClick={addApiKeyRow}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加密钥
+                    </Button>
+                  </div>
+                  <div className="grid gap-2">
+                    {apiKeyRows.map((row, index) => (
+                      <div key={row.id} className="flex items-center gap-2">
+                        <Input
+                          id={index === 0 ? "aggregate-api-key" : undefined}
+                          type="password"
+                          placeholder={`请输入密钥 ${index + 1}`}
+                          value={row.value}
+                          disabled={!isServiceReady}
+                          onChange={(event) =>
+                            updateApiKeyRow(row.id, event.target.value)
+                          }
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive"
+                          disabled={!isServiceReady || apiKeyRows.length <= 1}
+                          onClick={() => removeApiKeyRow(row.id)}
+                        >
+                          <X className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ) : (
                 <div className="grid gap-4 lg:grid-cols-2">
@@ -948,13 +1196,14 @@ export function AggregateApiModal({
                 <div className="space-y-2 border-t pt-2">
                   <Label className="flex items-center gap-1.5 text-xs text-primary">
                     <ShieldCheck className="h-3.5 w-3.5" /> 新密钥已生成
+                    {generatedKey.split("\n").length > 1
+                      ? `（${generatedKey.split("\n").length} 个）`
+                      : ""}
                   </Label>
                   <div className="flex gap-2">
-                    <Input
-                      value={generatedKey}
-                      readOnly
-                      className="bg-primary/5 font-mono text-sm"
-                    />
+                    <div className="max-h-28 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-all rounded-md border border-input bg-primary/5 px-3 py-2 font-mono text-sm leading-5">
+                      {generatedKey}
+                    </div>
                     <Button
                       variant="outline"
                       onClick={() => void copyKey()}

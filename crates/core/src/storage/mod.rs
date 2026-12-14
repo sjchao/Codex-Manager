@@ -258,6 +258,8 @@ pub struct AggregateApi {
     pub id: String,
     pub provider_type: String,
     pub supported_models: Vec<String>,
+    /// 上游模型ID -> 对外模型名；转发时按对外名匹配并替换为上游ID。
+    pub model_mapping: std::collections::BTreeMap<String, String>,
     pub supplier_name: Option<String>,
     pub sort: i64,
     pub url: String,
@@ -822,6 +824,19 @@ impl Storage {
             include_str!("../../migrations/068_aggregate_apis_request_compression.sql"),
             |s| s.ensure_aggregate_api_request_compression_column(),
         )?;
+        self.apply_sql_or_compat_migration(
+            "069_aggregate_apis_model_mapping",
+            include_str!("../../migrations/069_aggregate_apis_model_mapping.sql"),
+            |s| s.ensure_aggregate_api_model_mapping_column(),
+        )?;
+        self.apply_sql_or_compat_migration(
+            "070_aggregate_api_credentials",
+            include_str!("../../migrations/070_aggregate_api_credentials.sql"),
+            |s| s.ensure_aggregate_api_credentials_table(),
+        )?;
+        self.apply_compat_migration("071_aggregate_api_credentials_backfill", |s| {
+            s.backfill_aggregate_api_credentials()
+        })?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;
         self.ensure_api_key_allowed_models_column()?;
@@ -830,6 +845,7 @@ impl Storage {
         self.ensure_aggregate_apis_table()?;
         self.ensure_sub2api_accounts_table()?;
         self.ensure_aggregate_api_secrets_table()?;
+        self.ensure_aggregate_api_credentials_table()?;
         self.ensure_request_token_stats_table()?;
         self.ensure_request_token_daily_stats_table()?;
         self.ensure_gateway_error_logs_table()?;

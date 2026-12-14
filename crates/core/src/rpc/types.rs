@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -419,6 +420,8 @@ pub struct AggregateApiSummary {
     pub id: String,
     pub provider_type: String,
     pub supported_models: Vec<String>,
+    #[serde(default)]
+    pub model_mapping: BTreeMap<String, String>,
     pub supplier_name: Option<String>,
     pub sort: i64,
     pub url: String,

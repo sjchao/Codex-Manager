@@ -1260,6 +1260,55 @@ fn aggregate_api_supported_models_migration_preserves_supplier_secrets() {
 }
 
 #[test]
+fn aggregate_api_credentials_backfill_copies_legacy_secrets_once() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage
+        .conn
+        .execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE aggregate_apis (
+                id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE aggregate_api_secrets (
+                aggregate_api_id TEXT PRIMARY KEY REFERENCES aggregate_apis(id) ON DELETE CASCADE,
+                secret_value TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             INSERT INTO aggregate_apis (id, url, created_at, updated_at)
+                VALUES ('agg-cred-legacy', 'https://aggregate.example.test', 1, 1);
+             INSERT INTO aggregate_api_secrets (aggregate_api_id, secret_value, created_at, updated_at)
+                VALUES ('agg-cred-legacy', 'secret-a', 1, 1);",
+        )
+        .expect("create legacy schema");
+
+    storage
+        .backfill_aggregate_api_credentials()
+        .expect("backfill credentials");
+    assert_eq!(
+        storage
+            .list_aggregate_api_secrets("agg-cred-legacy")
+            .expect("list credentials"),
+        vec!["secret-a".to_string()]
+    );
+
+    // 重复回填不重复插入。
+    storage
+        .backfill_aggregate_api_credentials()
+        .expect("backfill credentials again");
+    assert_eq!(
+        storage
+            .list_aggregate_api_secrets("agg-cred-legacy")
+            .expect("list credentials after repeated backfill")
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn legacy_model_stats_table_is_rebuilt_and_backfilled_on_init() {
     let storage = Storage::open_in_memory().expect("open in memory");
     storage.init().expect("init");

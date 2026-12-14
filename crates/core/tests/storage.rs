@@ -127,6 +127,10 @@ fn storage_aggregate_api_supported_models_roundtrip() {
             "gpt-image2".to_string(),
             " ".to_string(),
         ],
+        model_mapping: std::collections::BTreeMap::from([(
+            "deepseek41flash1017".to_string(),
+            "deepseek-flash".to_string(),
+        )]),
         supplier_name: Some("aggregate".to_string()),
         sort: 10,
         url: "https://aggregate.example.com/v1".to_string(),
@@ -153,6 +157,31 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         .expect("find aggregate api")
         .expect("aggregate api exists");
     assert_eq!(loaded.supported_models, vec!["gpt-5", "gpt-image2"]);
+    assert_eq!(
+        loaded.model_mapping,
+        std::collections::BTreeMap::from([(
+            "deepseek41flash1017".to_string(),
+            "deepseek-flash".to_string(),
+        )])
+    );
+
+    storage
+        .update_aggregate_api_model_mapping(
+            "agg-models-1",
+            &std::collections::BTreeMap::from([(
+                "glm-4.6".to_string(),
+                "glm".to_string(),
+            )]),
+        )
+        .expect("update aggregate api model mapping");
+    let updated_mapping = storage
+        .find_aggregate_api_by_id("agg-models-1")
+        .expect("find aggregate api after mapping update")
+        .expect("aggregate api exists after mapping update");
+    assert_eq!(
+        updated_mapping.model_mapping.get("glm-4.6").map(String::as_str),
+        Some("glm")
+    );
 
     storage
         .update_aggregate_api_supported_models(
@@ -188,6 +217,96 @@ fn storage_aggregate_api_supported_models_roundtrip() {
 }
 
 #[test]
+fn storage_aggregate_api_multi_secrets_roundtrip() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage.init().expect("init schema");
+    storage
+        .insert_aggregate_api(&AggregateApi {
+            id: "agg-keys-1".to_string(),
+            provider_type: "codex".to_string(),
+            supported_models: vec![],
+            model_mapping: Default::default(),
+            supplier_name: Some("multi-key".to_string()),
+            sort: 0,
+            url: "https://aggregate.example.com/v1".to_string(),
+            auth_type: "apikey".to_string(),
+            auth_params_json: None,
+            request_compression: None,
+            action: None,
+            status: "active".to_string(),
+            created_at: now_ts(),
+            updated_at: now_ts(),
+            last_test_at: None,
+            last_test_status: None,
+            last_test_error: None,
+            sub2api_account_id: None,
+            active_time_start: None,
+            active_time_end: None,
+        })
+        .expect("insert aggregate api");
+
+    storage
+        .replace_aggregate_api_secrets(
+            "agg-keys-1",
+            &["key-a".to_string(), "key-b".to_string()],
+        )
+        .expect("replace secrets");
+    assert_eq!(
+        storage.list_aggregate_api_secrets("agg-keys-1").expect("list secrets"),
+        vec!["key-a".to_string(), "key-b".to_string()]
+    );
+    assert_eq!(
+        storage
+            .find_aggregate_api_secret_by_id("agg-keys-1")
+            .expect("legacy mirror"),
+        Some("key-a".to_string())
+    );
+
+    storage
+        .replace_aggregate_api_secrets("agg-keys-1", &["key-c".to_string()])
+        .expect("replace with single secret");
+    assert_eq!(
+        storage.list_aggregate_api_secrets("agg-keys-1").expect("list secrets"),
+        vec!["key-c".to_string()]
+    );
+
+    // 仅旧版单密钥表存在数据时作为兜底返回。
+    storage
+        .insert_aggregate_api(&AggregateApi {
+            id: "agg-legacy-only".to_string(),
+            provider_type: "codex".to_string(),
+            supported_models: vec![],
+            model_mapping: Default::default(),
+            supplier_name: None,
+            sort: 0,
+            url: "https://legacy.example.com/v1".to_string(),
+            auth_type: "apikey".to_string(),
+            auth_params_json: None,
+            request_compression: None,
+            action: None,
+            status: "active".to_string(),
+            created_at: now_ts(),
+            updated_at: now_ts(),
+            last_test_at: None,
+            last_test_status: None,
+            last_test_error: None,
+            sub2api_account_id: None,
+            active_time_start: None,
+            active_time_end: None,
+        })
+        .expect("insert legacy aggregate api");
+    storage
+        .upsert_aggregate_api_secret("agg-legacy-only", "legacy-key")
+        .expect("upsert legacy secret");
+    assert_eq!(
+        storage
+            .list_aggregate_api_secrets("agg-legacy-only")
+            .expect("fallback legacy secret"),
+        vec!["legacy-key".to_string()]
+    );
+}
+
+#[test]
 fn storage_aggregate_api_list_uses_created_at_as_tiebreaker() {
     let storage = Storage::open_in_memory().expect("open in memory");
     storage.init().expect("init schema");
@@ -197,6 +316,7 @@ fn storage_aggregate_api_list_uses_created_at_as_tiebreaker() {
             id: "agg-created-old".to_string(),
             provider_type: "codex".to_string(),
             supported_models: vec![],
+            model_mapping: Default::default(),
             supplier_name: Some("older-created".to_string()),
             sort: 10,
             url: "https://aggregate.example.com/old".to_string(),
@@ -221,6 +341,7 @@ fn storage_aggregate_api_list_uses_created_at_as_tiebreaker() {
             id: "agg-created-new".to_string(),
             provider_type: "codex".to_string(),
             supported_models: vec![],
+            model_mapping: Default::default(),
             supplier_name: Some("newer-created".to_string()),
             sort: 10,
             url: "https://aggregate.example.com/new".to_string(),

@@ -57,23 +57,21 @@ struct UserPassAuthParams {
     password_name: Option<String>,
 }
 
-/// 函数 `normalize_secret`
-///
-/// 作者: gaohongshun
-///
-/// 时间: 2026-04-02
-///
-/// # 参数
-/// - value: 参数 value
-///
-/// # 返回
-/// 返回函数执行结果
-fn normalize_secret(value: Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+/// 归一化多密钥列表：去空白、去空项、按原顺序去重；`keys` 为空时回退到单个 `key`。
+fn normalize_api_keys(keys: Option<Vec<String>>, key: Option<String>) -> Vec<String> {
+    let source = keys
+        .filter(|values| values.iter().any(|value| !value.trim().is_empty()))
+        .or_else(|| key.map(|value| vec![value]))
+        .unwrap_or_default();
+    let mut normalized: Vec<String> = Vec::new();
+    for value in source {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        normalized.push(trimmed.to_string());
+    }
+    normalized
 }
 
 /// 函数 `normalize_supplier_name`
@@ -145,6 +143,45 @@ fn normalize_request_compression(value: Option<String>) -> Result<String, String
         }
         None => Ok(AGGREGATE_API_REQUEST_COMPRESSION_OFF.to_string()),
     }
+}
+
+/// 模型映射为「上游模型ID -> 对外模型名」；转发时客户端用对外名请求，
+/// 上游收到的是映射后的 ID。空值/同名映射直接丢弃。
+fn normalize_model_mapping(
+    value: Option<serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let Some(object) = value.as_object() else {
+        return Err("modelMapping must be an object".to_string());
+    };
+    let mut mapping: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for (upstream_model, exposed_model) in object {
+        let upstream_model = upstream_model.trim();
+        let Some(exposed_model) = exposed_model.as_str() else {
+            return Err("modelMapping values must be strings".to_string());
+        };
+        let exposed_model = exposed_model.trim();
+        if upstream_model.is_empty() || exposed_model.is_empty() {
+            continue;
+        }
+        if upstream_model.eq_ignore_ascii_case(exposed_model) {
+            continue;
+        }
+        let duplicate = mapping
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(upstream_model))
+            || mapping
+                .values()
+                .any(|existing| existing.eq_ignore_ascii_case(exposed_model));
+        if duplicate {
+            continue;
+        }
+        mapping.insert(upstream_model.to_string(), exposed_model.to_string());
+    }
+    Ok(mapping)
 }
 
 fn normalize_action(value: Option<String>) -> Result<Option<String>, String> {
@@ -274,13 +311,13 @@ mod tests {
     use super::{
         action_path_or_default, aggregate_api_today_cache_usage,
         backfill_empty_aggregate_api_models, build_codex_probe_body,
-        normalize_action_override, normalize_active_time_range, probe_accept_header,
-        probe_claude_endpoint,
-        probe_codex_endpoint,
+        normalize_action_override, normalize_active_time_range, normalize_model_mapping,
+        probe_accept_header, probe_claude_endpoint, probe_codex_endpoint,
         probe_default_path_for_model_type, probe_model_for_aggregate_api, probe_model_for_type,
         refresh_aggregate_api_model_catalog,
     };
     use crate::gateway::ModelType;
+    use serde_json::json;
 
     fn unique_temp_db_path() -> PathBuf {
         let unique = SystemTime::now()
@@ -295,6 +332,7 @@ mod tests {
             id: "agg-test".to_string(),
             provider_type: "claude".to_string(),
             supported_models: vec![],
+            model_mapping: Default::default(),
             supplier_name: Some("test".to_string()),
             sort: 0,
             url: "https://open.bigmodel.cn/api/anthropic".to_string(),
@@ -320,6 +358,34 @@ mod tests {
         let value =
             normalize_action_override(Some(false), Some("/v1/messages".to_string())).unwrap();
         assert_eq!(value, Some(None));
+    }
+
+    #[test]
+    fn model_mapping_normalization_skips_invalid_and_duplicate_entries() {
+        let mapping = normalize_model_mapping(Some(json!({
+            " deepseek41flash1017 ": " deepseek-flash ",
+            "glm-4.6": "GLM-4.6",
+            " ": "skipped",
+            "empty-value": " ",
+        })))
+        .expect("normalize mapping");
+        assert_eq!(mapping.len(), 1);
+        assert_eq!(
+            mapping.get("deepseek41flash1017").map(String::as_str),
+            Some("deepseek-flash")
+        );
+
+        let duplicate = normalize_model_mapping(Some(json!({
+            "model-a": "same-alias",
+            "model-b": "SAME-ALIAS",
+        })))
+        .expect("normalize duplicate mapping");
+        assert_eq!(duplicate.len(), 1);
+
+        assert!(normalize_model_mapping(Some(json!("not-an-object"))).is_err());
+        assert!(normalize_model_mapping(Some(serde_json::Value::Null))
+            .expect("null mapping")
+            .is_empty());
     }
 
     #[test]
@@ -1791,6 +1857,7 @@ pub(crate) fn list_aggregate_apis() -> Result<Vec<AggregateApiSummary>, String> 
             id: item.id,
             provider_type: item.provider_type,
             supported_models: item.supported_models,
+            model_mapping: item.model_mapping,
             supplier_name: item.supplier_name,
             sort: item.sort,
             url: item.url,
@@ -1853,12 +1920,15 @@ pub(crate) fn create_aggregate_api(
     active_time_start: Option<String>,
     active_time_end: Option<String>,
     request_compression: Option<String>,
+    model_mapping: Option<serde_json::Value>,
+    keys: Option<Vec<String>>,
 ) -> Result<AggregateApiCreateResult, String> {
     let storage = open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let normalized_provider_type = normalize_provider_type(provider_type)?;
     let (active_time_start, active_time_end) =
         normalize_active_time_range(active_time_start, active_time_end)?;
     let normalized_request_compression = normalize_request_compression(request_compression)?;
+    let normalized_model_mapping = normalize_model_mapping(model_mapping)?;
     let normalized_supported_models = normalize_supported_models(
         supported_models.unwrap_or_default().as_slice(),
     );
@@ -1870,8 +1940,12 @@ pub(crate) fn create_aggregate_api(
     let normalized_auth_params_json =
         normalize_auth_params_json(normalized_auth_type.as_str(), auth_custom_enabled, auth_params)?;
     let normalized_action = normalize_action_override(action_custom_enabled, action)?.unwrap_or(None);
-    let normalized_secret = if normalized_auth_type == AGGREGATE_API_AUTH_APIKEY {
-        normalize_secret(key).ok_or_else(|| "key is required".to_string())?
+    let normalized_secrets = if normalized_auth_type == AGGREGATE_API_AUTH_APIKEY {
+        let keys = normalize_api_keys(keys, key);
+        if keys.is_empty() {
+            return Err("key is required".to_string());
+        }
+        keys
     } else {
         let username = username
             .as_deref()
@@ -1883,7 +1957,7 @@ pub(crate) fn create_aggregate_api(
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| "password is required".to_string())?;
-        serialize_userpass_secret(username, password)?
+        vec![serialize_userpass_secret(username, password)?]
     };
     let id = generate_aggregate_api_id();
     let normalized_sub2api_account_id = sub2api_account_id
@@ -1904,6 +1978,7 @@ pub(crate) fn create_aggregate_api(
         id: id.clone(),
         provider_type: normalized_provider_type,
         supported_models: normalized_supported_models,
+        model_mapping: normalized_model_mapping,
         supplier_name: Some(normalized_supplier_name),
         sort: normalized_sort,
         url: normalized_url,
@@ -1926,7 +2001,7 @@ pub(crate) fn create_aggregate_api(
     storage
         .insert_aggregate_api(&record)
         .map_err(|err| err.to_string())?;
-    if let Err(err) = storage.upsert_aggregate_api_secret(&id, &normalized_secret) {
+    if let Err(err) = storage.replace_aggregate_api_secrets(&id, normalized_secrets.as_slice()) {
         let _ = storage.delete_aggregate_api(&id);
         return Err(format!("persist aggregate api secret failed: {err}"));
     }
@@ -1936,7 +2011,7 @@ pub(crate) fn create_aggregate_api(
     Ok(AggregateApiCreateResult {
         id,
         key: if record.auth_type == AGGREGATE_API_AUTH_APIKEY {
-            normalized_secret
+            normalized_secrets.join("\n")
         } else {
             String::new()
         },
@@ -1973,6 +2048,8 @@ pub(crate) fn update_aggregate_api(
     active_time_start: Option<String>,
     active_time_end: Option<String>,
     request_compression: Option<String>,
+    model_mapping: Option<serde_json::Value>,
+    keys: Option<Vec<String>>,
 ) -> Result<(), String> {
     if api_id.is_empty() {
         return Err("aggregate api id required".to_string());
@@ -2053,6 +2130,13 @@ pub(crate) fn update_aggregate_api(
             .map_err(|err| err.to_string())?;
     }
 
+    if model_mapping.is_some() {
+        let normalized = normalize_model_mapping(model_mapping)?;
+        storage
+            .update_aggregate_api_model_mapping(api_id, &normalized)
+            .map_err(|err| err.to_string())?;
+    }
+
     if let Some(auth_params_json) =
         normalize_auth_params_json(next_auth_type.as_str(), auth_custom_enabled, auth_params)?
     {
@@ -2082,13 +2166,13 @@ pub(crate) fn update_aggregate_api(
     }
 
     if next_auth_type == AGGREGATE_API_AUTH_APIKEY {
-        let normalized_secret = normalize_secret(key);
-        if auth_type_changed && normalized_secret.is_none() {
+        let normalized_keys = normalize_api_keys(keys, key);
+        if auth_type_changed && normalized_keys.is_empty() {
             return Err("key is required when switching authType to apikey".to_string());
         }
-        if let Some(secret) = normalized_secret {
+        if !normalized_keys.is_empty() {
             storage
-                .upsert_aggregate_api_secret(api_id, &secret)
+                .replace_aggregate_api_secrets(api_id, normalized_keys.as_slice())
                 .map_err(|err| err.to_string())?;
         }
     } else {
@@ -2105,7 +2189,7 @@ pub(crate) fn update_aggregate_api(
         if has_user && has_pass {
             let secret = serialize_userpass_secret(username, password)?;
             storage
-                .upsert_aggregate_api_secret(api_id, &secret)
+                .replace_aggregate_api_secrets(api_id, &[secret])
                 .map_err(|err| err.to_string())?;
         }
     }
@@ -2131,8 +2215,10 @@ pub(crate) fn refresh_aggregate_api_model_catalog(
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "aggregate api not found".to_string())?;
     let secret = storage
-        .find_aggregate_api_secret_by_id(api_id)
+        .list_aggregate_api_secrets(api_id)
         .map_err(|err| err.to_string())?
+        .into_iter()
+        .next()
         .ok_or_else(|| "aggregate api secret not found".to_string())?;
     let models = probe_codex_models_endpoint(&gateway::fresh_upstream_client(), &api, secret.as_str())?;
     Ok(AggregateApiModelCatalogResult {
@@ -2152,8 +2238,10 @@ pub(crate) fn backfill_empty_aggregate_api_models() -> Result<(), String> {
             && api.supported_models.is_empty()
     }) {
         let Some(secret) = storage
-            .find_aggregate_api_secret_by_id(api.id.as_str())
+            .list_aggregate_api_secrets(api.id.as_str())
             .map_err(|err| err.to_string())?
+            .into_iter()
+            .next()
         else {
             log::warn!("aggregate api {} has no secret for model catalog refresh", api.id);
             continue;
@@ -2241,13 +2329,15 @@ pub(crate) fn read_aggregate_api_secret(api_id: &str) -> Result<AggregateApiSecr
         .find_aggregate_api_by_id(api_id)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "aggregate api not found".to_string())?;
-    let key = storage
-        .find_aggregate_api_secret_by_id(api_id)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "aggregate api secret not found".to_string())?;
+    let secrets = storage
+        .list_aggregate_api_secrets(api_id)
+        .map_err(|err| err.to_string())?;
+    if secrets.is_empty() {
+        return Err("aggregate api secret not found".to_string());
+    }
     let auth_type = normalize_auth_type(Some(api.auth_type))?;
     if auth_type == AGGREGATE_API_AUTH_USERPASS {
-        let parsed: UserPassSecret = serde_json::from_str(key.as_str())
+        let parsed: UserPassSecret = serde_json::from_str(secrets[0].as_str())
             .map_err(|_| "invalid aggregate api secret".to_string())?;
         return Ok(AggregateApiSecretResult {
             id: api_id.to_string(),
@@ -2259,7 +2349,7 @@ pub(crate) fn read_aggregate_api_secret(api_id: &str) -> Result<AggregateApiSecr
     }
     Ok(AggregateApiSecretResult {
         id: api_id.to_string(),
-        key,
+        key: secrets.join("\n"),
         auth_type,
         username: None,
         password: None,
@@ -2288,26 +2378,43 @@ pub(crate) fn test_aggregate_api_connection(
         .find_aggregate_api_by_id(api_id)
         .map_err(|err| err.to_string())?
         .ok_or_else(|| "aggregate api not found".to_string())?;
-    let secret = storage
-        .find_aggregate_api_secret_by_id(api_id)
+    let secrets = storage
+        .list_aggregate_api_secrets(api_id)
         .map_err(|err| err.to_string())?;
-    let Some(secret) = secret else {
+    if secrets.is_empty() {
         return Err("aggregate api secret not found".to_string());
-    };
+    }
     let client = gateway::fresh_upstream_client_with_timeout(
         std::time::Duration::from_secs(AGGREGATE_API_TEST_TIMEOUT_SECS),
     );
     let started_at = Instant::now();
     let provider_type = normalize_provider_type_value(api.provider_type.as_str());
+    // 多密钥依次尝试：任一密钥可用即视为连通。
     let (model, result) = if probe_codex_only_for_provider(provider_type.as_str()) {
         let (model_type, model) = probe_model_for_aggregate_api(&api)?;
-        let result = probe_codex_real_endpoint(&client, &api, &secret, model_type, model.as_str());
+        let mut result = Err("aggregate api secret not found".to_string());
+        for secret in &secrets {
+            match probe_codex_real_endpoint(&client, &api, secret, model_type, model.as_str()) {
+                Ok(code) => {
+                    result = Ok(code);
+                    break;
+                }
+                Err(err) => result = Err(err),
+            }
+        }
         (model, result)
     } else {
-        (
-            AGGREGATE_API_CLAUDE_TEST_MODEL.to_string(),
-            probe_claude_endpoint(&client, &api, &secret),
-        )
+        let mut result = Err("aggregate api secret not found".to_string());
+        for secret in &secrets {
+            match probe_claude_endpoint(&client, &api, secret) {
+                Ok(code) => {
+                    result = Ok(code);
+                    break;
+                }
+                Err(err) => result = Err(err),
+            }
+        }
+        (AGGREGATE_API_CLAUDE_TEST_MODEL.to_string(), result)
     };
     let (ok, status_code, last_error) = match result {
         Ok(code) => (true, Some(code), None),

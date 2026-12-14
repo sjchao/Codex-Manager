@@ -1872,6 +1872,7 @@ fn aggregate_api_models_return_the_enabled_supported_model_union() {
                 id: id.to_string(),
                 provider_type: "codex".to_string(),
                 supported_models: models.into_iter().map(str::to_string).collect(),
+                model_mapping: Default::default(),
                 supplier_name: Some(id.to_string()),
                 sort: 0,
                 url: "https://example.com/v1".to_string(),

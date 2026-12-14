@@ -117,6 +117,10 @@ fn aggregate_api_summary_serialization_includes_supported_models() {
         id: "agg_1".to_string(),
         provider_type: "codex".to_string(),
         supported_models: vec!["gpt-5.6-terra".to_string(), "gpt-image2".to_string()],
+        model_mapping: std::collections::BTreeMap::from([(
+            "deepseek41flash1017".to_string(),
+            "deepseek-flash".to_string(),
+        )]),
         supplier_name: Some("aggregate".to_string()),
         sort: 10,
         url: "https://aggregate.example.com/v1".to_string(),
@@ -147,6 +151,10 @@ fn aggregate_api_summary_serialization_includes_supported_models() {
     assert_eq!(
         obj.get("supportedModels"),
         Some(&serde_json::json!(["gpt-5.6-terra", "gpt-image2"]))
+    );
+    assert_eq!(
+        obj.get("modelMapping"),
+        Some(&serde_json::json!({"deepseek41flash1017": "deepseek-flash"}))
     );
     assert_eq!(obj.get("todayInputTokens"), Some(&serde_json::Value::from(1234)));
     assert_eq!(

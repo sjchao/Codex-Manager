@@ -185,8 +185,30 @@ fn collect_aggregate_api_model_options(
         }) {
             continue;
         }
+        let mapped_models = api
+            .model_mapping
+            .iter()
+            .map(|(upstream, exposed)| (upstream.to_ascii_lowercase(), exposed.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
         for model in api.supported_models {
             let slug = model.trim();
+            if slug.is_empty() {
+                continue;
+            }
+            // 已配置映射的上游模型对外展示映射名，未映射的保持原样。
+            let slug = mapped_models
+                .get(slug.to_ascii_lowercase().as_str())
+                .copied()
+                .unwrap_or(slug);
+            if seen.insert(slug.to_ascii_lowercase()) {
+                items.push(ModelOption {
+                    slug: slug.to_string(),
+                    display_name: slug.to_string(),
+                });
+            }
+        }
+        for exposed in api.model_mapping.values() {
+            let slug = exposed.trim();
             if !slug.is_empty() && seen.insert(slug.to_ascii_lowercase()) {
                 items.push(ModelOption {
                     slug: slug.to_string(),

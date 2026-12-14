@@ -113,10 +113,12 @@ interface ApiKeyPayload {
 interface AggregateApiPayload {
   providerType?: string | null;
   supportedModels?: string[] | null;
+  modelMapping?: Record<string, string> | null;
   supplierName?: string | null;
   sort?: number | null;
   url?: string | null;
   key?: string | null;
+  keys?: string[] | null;
   authType?: string | null;
   authCustomEnabled?: boolean | null;
   authParams?: Record<string, unknown> | null;
@@ -477,10 +479,12 @@ export const accountClient = {
       withAddr({
         providerType: params.providerType || null,
         supportedModels: params.supportedModels || null,
+        modelMapping: params.modelMapping ?? null,
         supplierName: params.supplierName || null,
         sort: typeof params.sort === "number" ? params.sort : null,
         url: params.url || null,
         key: params.key || null,
+        keys: params.keys ?? null,
         authType: params.authType || null,
         authCustomEnabled:
           typeof params.authCustomEnabled === "boolean"
@@ -513,10 +517,12 @@ export const accountClient = {
         id: apiId,
         providerType: params.providerType || null,
         supportedModels: params.supportedModels || null,
+        modelMapping: params.modelMapping ?? null,
         supplierName: params.supplierName || null,
         sort: typeof params.sort === "number" ? params.sort : null,
         url: params.url || null,
         key: params.key || null,
+        keys: params.keys ?? null,
         authType: params.authType || null,
         authCustomEnabled:
           typeof params.authCustomEnabled === "boolean"

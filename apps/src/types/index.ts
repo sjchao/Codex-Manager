@@ -109,6 +109,8 @@ export interface AggregateApi {
   id: string;
   providerType: string;
   supportedModels: string[];
+  /** 上游模型ID -> 对外模型名 */
+  modelMapping: Record<string, string>;
   supplierName: string | null;
   sort: number;
   url: string;

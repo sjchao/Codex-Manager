@@ -22,6 +22,15 @@ fn api_id_param(req: &JsonRpcRequest) -> Option<&str> {
     super::str_param(req, "id").or_else(|| super::str_param(req, "apiId"))
 }
 
+/// null/缺省表示不修改映射，空对象表示清空。
+fn model_mapping_param(req: &JsonRpcRequest) -> Option<serde_json::Value> {
+    req.params
+        .as_ref()
+        .and_then(|params| params.get("modelMapping"))
+        .filter(|value| !value.is_null())
+        .cloned()
+}
+
 /// 函数 `try_handle`
 ///
 /// 作者: gaohongshun
@@ -60,6 +69,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let active_time_start = super::string_param(req, "activeTimeStart");
             let active_time_end = super::string_param(req, "activeTimeEnd");
             let request_compression = super::string_param(req, "requestCompression");
+            let model_mapping = model_mapping_param(req);
+            let keys = super::string_array_param(req, "keys");
             super::value_or_error(create_aggregate_api(
                 url,
                 key,
@@ -78,6 +89,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 active_time_start,
                 active_time_end,
                 request_compression,
+                model_mapping,
+                keys,
             ))
         }
         "aggregateApi/update" => {
@@ -103,6 +116,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let active_time_start = super::string_param(req, "activeTimeStart");
             let active_time_end = super::string_param(req, "activeTimeEnd");
             let request_compression = super::string_param(req, "requestCompression");
+            let model_mapping = model_mapping_param(req);
+            let keys = super::string_array_param(req, "keys");
             super::ok_or_error(update_aggregate_api(
                 api_id,
                 url,
@@ -122,6 +137,8 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 active_time_start,
                 active_time_end,
                 request_compression,
+                model_mapping,
+                keys,
             ))
         }
         "aggregateApi/readSecret" => {

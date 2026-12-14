@@ -2515,6 +2515,7 @@ fn rpc_apikey_models_include_aggregate_api_models() {
                 id: id.to_string(),
                 provider_type: provider_type.to_string(),
                 supported_models: models.into_iter().map(str::to_string).collect(),
+                model_mapping: Default::default(),
                 supplier_name: Some(id.to_string()),
                 sort: 0,
                 url: "https://example.com/v1".to_string(),

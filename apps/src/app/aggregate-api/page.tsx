@@ -129,6 +129,31 @@ function formatCacheHitRateLabel(rate: number | null): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
+/** 支持模型列只展示映射后的对外模型名；未映射的保持原 ID。 */
+function getDisplayedModels(api: AggregateApi): string[] {
+  const mappingByUpstream = new Map(
+    Object.entries(api.modelMapping || {}).map(([upstream, exposed]) => [
+      upstream.trim().toLowerCase(),
+      exposed.trim(),
+    ]),
+  );
+  const seen = new Set<string>();
+  const models: string[] = [];
+  const push = (value: string) => {
+    const slug = value.trim();
+    if (!slug || seen.has(slug.toLowerCase())) return;
+    seen.add(slug.toLowerCase());
+    models.push(slug);
+  };
+  for (const model of api.supportedModels) {
+    push(mappingByUpstream.get(model.trim().toLowerCase()) || model);
+  }
+  for (const exposed of mappingByUpstream.values()) {
+    push(exposed);
+  }
+  return models;
+}
+
 function isNowWithinActiveTimeWindow(
   start: string | null,
   end: string | null,
@@ -528,6 +553,13 @@ export default function AggregateApiPage() {
     if (authType === "userpass") {
       return `${secret.username || ""}:${secret.password || ""}`;
     }
+    const keys = String(secret.key || "")
+      .split("\n")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    if (keys.length > 1) {
+      return `[${keys.length} 个] ${keys.join(" · ")}`;
+    }
     return secret.key || "";
   };
 
@@ -703,6 +735,7 @@ export default function AggregateApiPage() {
                         api.activeTimeStart,
                         api.activeTimeEnd,
                       );
+                      const displayedModels = getDisplayedModels(api);
 
                       return (
                         <TableRow key={api.id} className="group">
@@ -764,8 +797,8 @@ export default function AggregateApiPage() {
                                   {`${api.activeTimeStart}~${api.activeTimeEnd}`}
                                 </Badge>
                               ) : null}
-                              {api.supportedModels.length > 0 ? (
-                                api.supportedModels.map((model) => (
+                              {displayedModels.length > 0 ? (
+                                displayedModels.map((model) => (
                                   <Badge
                                     key={model.toLowerCase()}
                                     variant="outline"

@@ -659,7 +659,10 @@ fn sync_one_aggregate_api_usage(
             (credential.auth_token, credential.refresh_token, credential.token_expires_at, UsageTokenOwner::AggregateApi(api.id.as_str()))
         }
     };
-    let api_key = storage.find_aggregate_api_secret_by_id(api.id.as_str()).ok().flatten();
+    let api_key = storage
+        .list_aggregate_api_secrets(api.id.as_str())
+        .ok()
+        .and_then(|secrets| secrets.into_iter().next());
     let origin = sub2api_origin_from_url(bound_account.as_ref().map(|a| a.base_url.as_str()).unwrap_or(api.url.as_str()))?;
     let client = crate::gateway::fresh_upstream_client_with_timeout(Duration::from_secs(30));
     let today = Local::now().date_naive().format("%F").to_string();
@@ -964,6 +967,7 @@ mod tests {
                 id: "agg-dashboard".to_string(),
                 provider_type: "codex".to_string(),
                 supported_models: Vec::new(),
+                model_mapping: Default::default(),
                 supplier_name: None,
                 sort: 0,
                 url: "https://sub2api.example".to_string(),

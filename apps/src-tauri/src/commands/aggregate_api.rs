@@ -54,6 +54,8 @@ pub async fn service_aggregate_api_create(
     active_time_start: Option<String>,
     active_time_end: Option<String>,
     request_compression: Option<String>,
+    model_mapping: Option<serde_json::Value>,
+    keys: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let params = serde_json::json!({
         "providerType": provider_type,
@@ -62,6 +64,7 @@ pub async fn service_aggregate_api_create(
         "sort": sort,
         "url": url,
         "key": key,
+        "keys": keys,
         "authType": auth_type,
         "authCustomEnabled": auth_custom_enabled,
         "authParams": auth_params,
@@ -73,6 +76,7 @@ pub async fn service_aggregate_api_create(
         "activeTimeStart": active_time_start,
         "activeTimeEnd": active_time_end,
         "requestCompression": request_compression,
+        "modelMapping": model_mapping,
     });
     rpc_call_in_background("aggregateApi/create", addr, Some(params)).await
 }
@@ -115,6 +119,8 @@ pub async fn service_aggregate_api_update(
     active_time_start: Option<String>,
     active_time_end: Option<String>,
     request_compression: Option<String>,
+    model_mapping: Option<serde_json::Value>,
+    keys: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let params = serde_json::json!({
         "id": id,
@@ -124,6 +130,7 @@ pub async fn service_aggregate_api_update(
         "sort": sort,
         "url": url,
         "key": key,
+        "keys": keys,
         "authType": auth_type,
         "authCustomEnabled": auth_custom_enabled,
         "authParams": auth_params,
@@ -135,6 +142,7 @@ pub async fn service_aggregate_api_update(
         "activeTimeStart": active_time_start,
         "activeTimeEnd": active_time_end,
         "requestCompression": request_compression,
+        "modelMapping": model_mapping,
     });
     rpc_call_in_background("aggregateApi/update", addr, Some(params)).await
 }

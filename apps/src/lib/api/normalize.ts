@@ -594,6 +594,13 @@ export function normalizeAggregateApi(item: unknown): AggregateApi | null {
     supportedModels: asArray(source.supportedModels ?? source.supported_models)
       .map((model) => asString(model).trim())
       .filter(Boolean),
+    modelMapping: Object.fromEntries(
+      Object.entries(
+        asObject(source.modelMapping ?? source.model_mapping)
+      )
+        .map(([upstream, exposed]) => [upstream.trim(), asString(exposed).trim()] as const)
+        .filter(([upstream, exposed]) => upstream && exposed)
+    ),
     supplierName: asString(source.supplierName ?? source.supplier_name) || null,
     sort: asInteger(source.sort ?? source.priority, 0, 0),
     url: asString(source.url),

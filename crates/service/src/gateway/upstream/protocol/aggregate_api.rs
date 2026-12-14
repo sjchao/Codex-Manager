@@ -4,8 +4,9 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use tiny_http::Request;
 
@@ -18,6 +19,23 @@ use crate::gateway::model_type::ModelType;
 
 const AGGREGATE_API_RETRY_ATTEMPTS_PER_CHANNEL: usize = 3;
 const AGGREGATE_API_REQUEST_COMPRESSION_MIN_BYTES: usize = 64 * 1024;
+
+/// 每个聚合 API 的密钥轮询游标；进程内共享，跨请求递增。
+static AGGREGATE_API_SECRET_ROTATION: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn next_aggregate_api_secret(api_id: &str, secrets: &[String]) -> Option<String> {
+    if secrets.is_empty() {
+        return None;
+    }
+    let mut rotation = AGGREGATE_API_SECRET_ROTATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cursor = rotation.entry(api_id.to_string()).or_insert(0);
+    let secret = secrets.get(*cursor % secrets.len()).cloned();
+    *cursor = cursor.wrapping_add(1);
+    secret
+}
 
 fn candidate_request_compression(candidate: &AggregateApi) -> Option<&'static str> {
     let normalized = candidate
@@ -807,6 +825,47 @@ fn aggregate_api_supports_model(api: &AggregateApi, requested_model: Option<&str
     api.supported_models
         .iter()
         .any(|model| model.eq_ignore_ascii_case(requested_model))
+        || api
+            .model_mapping
+            .values()
+            .any(|model| model.eq_ignore_ascii_case(requested_model))
+}
+
+fn aggregate_api_mapped_upstream_model<'a>(
+    api: &'a AggregateApi,
+    requested_model: &str,
+) -> Option<&'a str> {
+    api.model_mapping
+        .iter()
+        .find(|(_, exposed_model)| exposed_model.eq_ignore_ascii_case(requested_model))
+        .map(|(upstream_model, _)| upstream_model.as_str())
+}
+
+/// 按供应商映射改写请求体 model：客户端用对外模型名，上游收到映射后的模型ID。
+fn apply_aggregate_api_model_mapping(
+    body: &Bytes,
+    api: &AggregateApi,
+) -> Option<(String, Bytes)> {
+    if api.model_mapping.is_empty() {
+        return None;
+    }
+    let mut payload = serde_json::from_slice::<serde_json::Value>(body.as_ref()).ok()?;
+    let obj = payload.as_object_mut()?;
+    let requested_model = obj.get("model")?.as_str()?.trim().to_string();
+    if requested_model.is_empty() {
+        return None;
+    }
+    let upstream_model = aggregate_api_mapped_upstream_model(api, requested_model.as_str())?;
+    if upstream_model.eq_ignore_ascii_case(requested_model.as_str()) {
+        return None;
+    }
+    let upstream_model = upstream_model.to_string();
+    obj.insert(
+        "model".to_string(),
+        serde_json::Value::String(upstream_model.clone()),
+    );
+    let rewritten = serde_json::to_vec(&payload).ok()?;
+    Some((upstream_model, Bytes::from(rewritten)))
 }
 
 /// 函数 `proxy_aggregate_request`
@@ -884,10 +943,10 @@ pub(in super::super) fn proxy_aggregate_request(
         last_attempt_aggregate_api_id = Some(candidate.id.clone());
         let candidate_supplier_name = candidate.supplier_name.clone();
         let candidate_url = candidate.url.clone();
-        let Some(secret) = storage
-            .find_aggregate_api_secret_by_id(candidate.id.as_str())
-            .map_err(|err| err.to_string())?
-        else {
+        let secrets = storage
+            .list_aggregate_api_secrets(candidate.id.as_str())
+            .map_err(|err| err.to_string())?;
+        if secrets.is_empty() {
             last_attempt_url = Some(candidate_url.clone());
             last_attempt_supplier_name = candidate_supplier_name.clone();
             last_attempt_error = Some("aggregate api secret not found".to_string());
@@ -900,7 +959,7 @@ pub(in super::super) fn proxy_aggregate_request(
                 last_attempt_error.as_deref(),
             );
             continue;
-        };
+        }
 
         let effective_path = effective_action_path(&candidate, path);
         let (auth_config, injected_headers) = match parse_auth_config(&candidate) {
@@ -921,19 +980,31 @@ pub(in super::super) fn proxy_aggregate_request(
             }
         };
 
+        let mapped_model = apply_aggregate_api_model_mapping(body, &candidate);
+        if let Some((upstream_model, _)) = mapped_model.as_ref() {
+            log::info!(
+                "event=aggregate_api_model_mapped candidate_id={} requested_model={} upstream_model={}",
+                candidate.id,
+                model_for_log.unwrap_or("unknown"),
+                upstream_model
+            );
+        }
+        let mapped_body = mapped_model.map(|(_, rewritten)| rewritten);
+        let effective_body = mapped_body.as_ref().unwrap_or(body);
+
         let compressed_body = if client_has_content_encoding
-            || body.len() < AGGREGATE_API_REQUEST_COMPRESSION_MIN_BYTES
+            || effective_body.len() < AGGREGATE_API_REQUEST_COMPRESSION_MIN_BYTES
         {
             None
         } else {
             candidate_request_compression(&candidate).and_then(|encoding| {
-                match compress_aggregate_request_body(body.as_ref(), encoding) {
+                match compress_aggregate_request_body(effective_body.as_ref(), encoding) {
                     Some(compressed) => {
                         log::info!(
                             "event=aggregate_api_request_compressed candidate_id={} algorithm={} pre_bytes={} post_bytes={}",
                             candidate.id,
                             encoding,
-                            body.len(),
+                            effective_body.len(),
                             compressed.len()
                         );
                         Some((compressed, encoding))
@@ -1018,6 +1089,13 @@ pub(in super::super) fn proxy_aggregate_request(
                 return Ok(());
             }
 
+            // 每次尝试轮询使用下一个密钥，重试时自然切换到其他密钥。
+            let Some(secret) =
+                next_aggregate_api_secret(candidate.id.as_str(), secrets.as_slice())
+            else {
+                continue;
+            };
+
             let mut url = match build_upstream_url(candidate_url.as_str(), effective_path.as_str()) {
                 Ok(url) => url,
                 Err(_) => {
@@ -1052,7 +1130,7 @@ pub(in super::super) fn proxy_aggregate_request(
                     (Some((compressed, encoding)), false) => {
                         (compressed.clone(), Some(*encoding))
                     }
-                    _ => (body.clone(), None),
+                    _ => (effective_body.clone(), None),
                 };
             let builder = build_aggregate_api_request(
                 &client,
@@ -1407,6 +1485,7 @@ mod bridge_tests {
             id: id.to_string(),
             provider_type: AGGREGATE_API_PROVIDER_CODEX.to_string(),
             supported_models: vec!["gpt-5.6-terra".to_string()],
+            model_mapping: Default::default(),
             supplier_name: None,
             sort,
             url: format!("https://{id}.example.com"),
@@ -1588,8 +1667,10 @@ mod tests {
     use codexmanager_core::storage::{AggregateApi, Storage};
 
     use super::{
-        aggregate_api_within_active_time_window, build_upstream_url, effective_action_path,
-        filter_aggregate_api_candidates, resolve_aggregate_api_rotation_candidates,
+        aggregate_api_mapped_upstream_model, aggregate_api_supports_model,
+        aggregate_api_within_active_time_window, apply_aggregate_api_model_mapping,
+        build_upstream_url, effective_action_path, filter_aggregate_api_candidates,
+        next_aggregate_api_secret, resolve_aggregate_api_rotation_candidates,
         resolve_passthrough_sse_protocol, should_failover_after_aggregate_bridge,
         should_retry_same_aggregate_candidate,
     };
@@ -1600,6 +1681,7 @@ mod tests {
             id: "agg-path-test".to_string(),
             provider_type: "claude".to_string(),
             supported_models: vec!["claude-haiku-4-5-20251001".to_string()],
+            model_mapping: Default::default(),
             supplier_name: Some("test".to_string()),
             sort: 0,
             url: "https://open.bigmodel.cn/api/anthropic".to_string(),
@@ -1617,6 +1699,68 @@ mod tests {
             active_time_start: None,
             active_time_end: None,
         }
+    }
+
+    #[test]
+    fn model_mapping_exposes_alias_for_matching() {
+        let mut api = aggregate_api_with_action(None);
+        api.model_mapping = std::collections::BTreeMap::from([(
+            "deepseek41flash1017".to_string(),
+            "deepseek-flash".to_string(),
+        )]);
+        assert!(aggregate_api_supports_model(&api, Some("deepseek-flash")));
+        assert!(aggregate_api_supports_model(&api, Some("DEEPSEEK-FLASH")));
+        assert!(!aggregate_api_supports_model(&api, Some("deepseek41flash1017")));
+        assert_eq!(
+            aggregate_api_mapped_upstream_model(&api, "deepseek-flash"),
+            Some("deepseek41flash1017")
+        );
+        assert_eq!(aggregate_api_mapped_upstream_model(&api, "other"), None);
+    }
+
+    #[test]
+    fn model_mapping_rewrites_request_body_model() {
+        let mut api = aggregate_api_with_action(None);
+        api.model_mapping = std::collections::BTreeMap::from([(
+            "deepseek41flash1017".to_string(),
+            "deepseek-flash".to_string(),
+        )]);
+        let body = bytes::Bytes::from_static(br#"{"model":"deepseek-flash","input":"hi"}"#);
+        let (upstream_model, rewritten) =
+            apply_aggregate_api_model_mapping(&body, &api).expect("mapping applied");
+        assert_eq!(upstream_model, "deepseek41flash1017");
+        let payload: serde_json::Value = serde_json::from_slice(rewritten.as_ref()).expect("json");
+        assert_eq!(payload["model"], "deepseek41flash1017");
+        assert_eq!(payload["input"], "hi");
+
+        let unmatched = bytes::Bytes::from_static(br#"{"model":"gpt-5","input":"hi"}"#);
+        assert!(apply_aggregate_api_model_mapping(&unmatched, &api).is_none());
+        let no_model = bytes::Bytes::from_static(br#"{"input":"hi"}"#);
+        assert!(apply_aggregate_api_model_mapping(&no_model, &api).is_none());
+    }
+
+    #[test]
+    fn aggregate_api_secret_rotation_cycles_in_order() {
+        let secrets = vec![
+            "key-a".to_string(),
+            "key-b".to_string(),
+            "key-c".to_string(),
+        ];
+        let api_id = format!("agg-rotation-test-{}", std::process::id());
+        let picks = (0..5)
+            .map(|_| next_aggregate_api_secret(api_id.as_str(), secrets.as_slice()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(picks, vec!["key-a", "key-b", "key-c", "key-a", "key-b"]);
+
+        let single_id = format!("agg-rotation-single-{}", std::process::id());
+        let single = vec!["only-key".to_string()];
+        for _ in 0..3 {
+            assert_eq!(
+                next_aggregate_api_secret(single_id.as_str(), single.as_slice()).as_deref(),
+                Some("only-key")
+            );
+        }
+        assert_eq!(next_aggregate_api_secret("agg-empty", &[]), None);
     }
 
     #[test]

@@ -52,6 +52,89 @@ fn insert_aggregate_platform_key(storage: &Storage, key_id: &str, platform_key: 
 /// # 返回
 /// 无
 #[test]
+fn aggregate_upstream_round_robins_multiple_secrets() {
+    let _lock = test_env_guard();
+    let dir = new_test_dir("codexmanager-aggregate-multi-secret-rotation");
+    let db_path: PathBuf = dir.join("codexmanager.db");
+    let _guard = EnvGuard::set("CODEXMANAGER_DB_PATH", db_path.to_string_lossy().as_ref());
+
+    let ok_body = chat_completion_response();
+    let (upstream_addr, captured_rx, upstream_join) =
+        start_mock_upstream_sequence(vec![(200, ok_body.clone()), (200, ok_body)]);
+
+    let storage = Storage::open(&db_path).expect("open db");
+    storage.init().expect("init schema");
+    insert_aggregate_platform_key(&storage, "gk_aggregate_rotation", "pk_aggregate_rotation");
+    storage
+        .insert_aggregate_api(&AggregateApi {
+            id: "agg-rotation".to_string(),
+            provider_type: "codex".to_string(),
+            supported_models: vec!["deepseek-flash".to_string()],
+            model_mapping: Default::default(),
+            supplier_name: Some("rotation-test".to_string()),
+            sort: 0,
+            url: format!("http://{upstream_addr}"),
+            auth_type: "apikey".to_string(),
+            auth_params_json: None,
+            request_compression: None,
+            action: None,
+            status: "active".to_string(),
+            created_at: now_ts(),
+            updated_at: now_ts(),
+            last_test_at: None,
+            last_test_status: None,
+            last_test_error: None,
+            sub2api_account_id: None,
+            active_time_start: None,
+            active_time_end: None,
+        })
+        .expect("insert aggregate api");
+    storage
+        .replace_aggregate_api_secrets(
+            "agg-rotation",
+            &["sk-key-1".to_string(), "sk-key-2".to_string()],
+        )
+        .expect("insert aggregate api secrets");
+
+    let server = TestServer::start();
+    let req_body =
+        r#"{"model":"deepseek-flash","stream":false,"messages":[{"role":"user","content":"hi"}]}"#;
+    for _ in 0..2 {
+        let (status, body) = post_http_raw(
+            &server.addr,
+            "/v1/chat/completions",
+            req_body,
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer pk_aggregate_rotation"),
+            ],
+        );
+        assert_eq!(status, 200, "response body: {body}");
+    }
+
+    let first = captured_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("first upstream request");
+    let second = captured_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("second upstream request");
+    let _ = upstream_join.join();
+
+    assert_eq!(
+        first.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-key-1"),
+        "first headers: {:?}",
+        first.headers
+    );
+    assert_eq!(
+        second.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-key-2"),
+        "second headers: {:?}",
+        second.headers
+    );
+}
+
+#[test]
 fn aggregate_upstream_request_forces_identity_accept_encoding() {
     // 中文注释：客户端声明的 accept-encoding 若透传到聚合上游，上游（如 DeepSeek
     // 官方 API）会压缩 SSE；压缩字节流会让按 UTF-8 逐行解析的转发泵报
@@ -76,6 +159,7 @@ fn aggregate_upstream_request_forces_identity_accept_encoding() {
             id: "agg-encoding".to_string(),
             provider_type: "codex".to_string(),
             supported_models: vec!["deepseek-flash".to_string()],
+            model_mapping: Default::default(),
             supplier_name: Some("encoding-test".to_string()),
             sort: 0,
             url: format!("http://{upstream_addr}"),
@@ -138,6 +222,7 @@ fn insert_compression_aggregate_api(
             id: api_id.to_string(),
             provider_type: "codex".to_string(),
             supported_models: vec!["deepseek-flash".to_string()],
+            model_mapping: Default::default(),
             supplier_name: Some("compression-test".to_string()),
             sort: 0,
             url: format!("http://{upstream_addr}"),
