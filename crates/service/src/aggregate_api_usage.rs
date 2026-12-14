@@ -984,6 +984,7 @@ mod tests {
                 sub2api_account_id: None,
                 active_time_start: None,
                 active_time_end: None,
+                allowed_api_key_ids: Vec::new(),
             })
             .expect("insert supplier");
         let payload = serde_json::json!({

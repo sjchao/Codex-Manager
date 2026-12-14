@@ -143,26 +143,33 @@ fn aggregate_api_model_options(
     storage: &codexmanager_core::storage::Storage,
     protocol_type: &str,
     excluded_aggregate_api_ids: &[String],
+    key_id: &str,
 ) -> Vec<ModelOption> {
     let provider_type = if protocol_type == PROTOCOL_ANTHROPIC_NATIVE {
         AGGREGATE_API_PROVIDER_CLAUDE
     } else {
         AGGREGATE_API_PROVIDER_CODEX
     };
-    collect_aggregate_api_model_options(storage, Some(provider_type), excluded_aggregate_api_ids)
+    collect_aggregate_api_model_options(
+        storage,
+        Some(provider_type),
+        excluded_aggregate_api_ids,
+        Some(key_id),
+    )
 }
 
 /// 收集全部启用聚合 API 的模型列表（不区分供应商），供模型选择器使用。
 pub(crate) fn aggregate_api_model_options_all(
     storage: &codexmanager_core::storage::Storage,
 ) -> Vec<ModelOption> {
-    collect_aggregate_api_model_options(storage, None, &[])
+    collect_aggregate_api_model_options(storage, None, &[], None)
 }
 
 fn collect_aggregate_api_model_options(
     storage: &codexmanager_core::storage::Storage,
     provider_type: Option<&str>,
     excluded_aggregate_api_ids: &[String],
+    key_id: Option<&str>,
 ) -> Vec<ModelOption> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
@@ -176,6 +183,16 @@ fn collect_aggregate_api_model_options(
     for api in apis {
         if excluded_aggregate_api_ids.iter().any(|id| id == &api.id) {
             continue;
+        }
+        if let Some(key_id) = key_id {
+            if !api.allowed_api_key_ids.is_empty()
+                && !api
+                    .allowed_api_key_ids
+                    .iter()
+                    .any(|allowed| allowed == key_id)
+            {
+                continue;
+            }
         }
         if !api.status.eq_ignore_ascii_case(AGGREGATE_API_STATUS_ACTIVE) {
             continue;
@@ -321,6 +338,7 @@ pub(super) fn maybe_respond_local_models(
             storage,
             protocol_type,
             excluded_aggregate_api_ids.as_slice(),
+            key_id,
         )
     } else if !cached_items.is_empty() {
         cached_items

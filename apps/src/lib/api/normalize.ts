@@ -651,6 +651,9 @@ export function normalizeAggregateApi(item: unknown): AggregateApi | null {
       asString(source.activeTimeStart ?? source.active_time_start) || null,
     activeTimeEnd:
       asString(source.activeTimeEnd ?? source.active_time_end) || null,
+    allowedApiKeyIds: asStringArray(
+      source.allowedApiKeyIds ?? source.allowed_api_key_ids
+    ),
   };
 }
 

@@ -134,6 +134,8 @@ export interface AggregateApi {
   todayCacheHitRate: number | null;
   activeTimeStart: string | null;
   activeTimeEnd: string | null;
+  /** 仅开放给这些平台密钥；为空表示对所有平台密钥开放 */
+  allowedApiKeyIds: string[];
 }
 
 export interface Sub2ApiAccount {

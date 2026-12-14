@@ -21,7 +21,7 @@ mod settings;
 mod tokens;
 mod usage;
 
-pub use aggregate_apis::normalize_supported_models;
+pub use aggregate_apis::{normalize_allowed_api_key_ids, normalize_supported_models};
 pub use api_keys::{normalize_allowed_models, normalize_excluded_aggregate_api_ids};
 pub use qoder::{
     QoderBucketUsageRow, QoderMember, QoderMemberQuota, QoderMemberUsageRow, QoderModelUsageRow,
@@ -276,6 +276,8 @@ pub struct AggregateApi {
     pub sub2api_account_id: Option<String>,
     pub active_time_start: Option<String>,
     pub active_time_end: Option<String>,
+    /// 仅开放给这些平台密钥；为空表示对所有平台密钥开放。
+    pub allowed_api_key_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -837,11 +839,17 @@ impl Storage {
         self.apply_compat_migration("071_aggregate_api_credentials_backfill", |s| {
             s.backfill_aggregate_api_credentials()
         })?;
+        self.apply_sql_or_compat_migration(
+            "072_aggregate_api_allowed_platform_keys",
+            include_str!("../../migrations/072_aggregate_api_allowed_platform_keys.sql"),
+            |s| s.ensure_aggregate_api_allowed_api_key_ids_column(),
+        )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;
         self.ensure_api_key_allowed_models_column()?;
         self.ensure_api_key_excluded_aggregate_api_ids_column()?;
         self.ensure_aggregate_api_active_time_columns()?;
+        self.ensure_aggregate_api_allowed_api_key_ids_column()?;
         self.ensure_aggregate_apis_table()?;
         self.ensure_sub2api_accounts_table()?;
         self.ensure_aggregate_api_secrets_table()?;

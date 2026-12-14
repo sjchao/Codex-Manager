@@ -144,6 +144,7 @@ fn aggregate_api_summary_serialization_includes_supported_models() {
         today_cache_hit_rate: Some(0.459),
         active_time_start: None,
         active_time_end: None,
+        allowed_api_key_ids: vec!["gk_1".to_string()],
     };
 
     let value = serde_json::to_value(summary).expect("serialize aggregate api summary");
@@ -164,6 +165,10 @@ fn aggregate_api_summary_serialization_includes_supported_models() {
     assert_eq!(
         obj.get("todayCacheHitRate"),
         Some(&serde_json::Value::from(0.459))
+    );
+    assert_eq!(
+        obj.get("allowedApiKeyIds"),
+        Some(&serde_json::json!(["gk_1"]))
     );
 }
 

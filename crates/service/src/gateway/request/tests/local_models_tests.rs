@@ -51,3 +51,85 @@ fn build_openai_models_list_outputs_expected_shape() {
         assert_eq!(item.get("owned_by").and_then(Value::as_str), Some("openai"));
     }
 }
+
+#[test]
+fn collect_aggregate_api_model_options_respects_allowed_platform_keys() {
+    use codexmanager_core::storage::{AggregateApi, Storage};
+
+    let storage = Storage::open_in_memory().expect("open storage");
+    storage.init().expect("init storage");
+
+    let make_api = |id: &str, model: &str, allowed_api_key_ids: Vec<String>| AggregateApi {
+        id: id.to_string(),
+        provider_type: "codex".to_string(),
+        supported_models: vec![model.to_string()],
+        model_mapping: Default::default(),
+        supplier_name: Some(id.to_string()),
+        sort: 0,
+        url: "https://aggregate.example.com/v1".to_string(),
+        auth_type: "apikey".to_string(),
+        auth_params_json: None,
+        request_compression: None,
+        action: None,
+        status: "active".to_string(),
+        created_at: 0,
+        updated_at: 0,
+        last_test_at: None,
+        last_test_status: None,
+        last_test_error: None,
+        sub2api_account_id: None,
+        active_time_start: None,
+        active_time_end: None,
+        allowed_api_key_ids,
+    };
+
+    storage
+        .insert_aggregate_api(&make_api("agg-open", "gpt-open", Vec::new()))
+        .expect("insert open supplier");
+    storage
+        .insert_aggregate_api(&make_api(
+            "agg-restricted",
+            "gpt-restricted",
+            vec!["gk-allowed".to_string()],
+        ))
+        .expect("insert restricted supplier");
+
+    let other_key_models = collect_aggregate_api_model_options(
+        &storage,
+        Some("codex"),
+        &[],
+        Some("gk-other"),
+    );
+    assert_eq!(
+        other_key_models
+            .iter()
+            .map(|item| item.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt-open"]
+    );
+
+    let mut allowed_key_models = collect_aggregate_api_model_options(
+        &storage,
+        Some("codex"),
+        &[],
+        Some("gk-allowed"),
+    );
+    allowed_key_models.sort_by(|left, right| left.slug.cmp(&right.slug));
+    assert_eq!(
+        allowed_key_models
+            .iter()
+            .map(|item| item.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt-open", "gpt-restricted"]
+    );
+
+    let mut all_models = aggregate_api_model_options_all(&storage);
+    all_models.sort_by(|left, right| left.slug.cmp(&right.slug));
+    assert_eq!(
+        all_models
+            .iter()
+            .map(|item| item.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gpt-open", "gpt-restricted"]
+    );
+}

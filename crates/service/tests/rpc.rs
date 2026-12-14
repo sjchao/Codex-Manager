@@ -2532,6 +2532,7 @@ fn rpc_apikey_models_include_aggregate_api_models() {
                 sub2api_account_id: None,
                 active_time_start: None,
                 active_time_end: None,
+                allowed_api_key_ids: Vec::new(),
             })
             .expect("insert aggregate api");
     }
@@ -2892,4 +2893,88 @@ fn rpc_requestlog_list_filters_by_key_name_and_prune_drops_old_logs() {
     assert!(remaining
         .iter()
         .all(|log| log.trace_id.as_deref() != Some("trc-prune-old")));
+}
+
+#[test]
+fn rpc_aggregate_api_allowed_platform_keys_create_and_update() {
+    let ctx = RpcTestContext::new("rpc-aggregate-api-allowed-platform-keys");
+    let storage = Storage::open(ctx.db_path()).expect("open db");
+    storage.init().expect("init schema");
+
+    let create_server = codexmanager_service::start_one_shot_server().expect("start server");
+    let create_req = JsonRpcRequest {
+        id: 91.into(),
+        method: "aggregateApi/create".to_string(),
+        params: Some(serde_json::json!({
+            "providerType": "codex",
+            "supplierName": "supplier",
+            "url": "https://aggregate.example.com/v1",
+            "keys": ["secret-1"],
+            "supportedModels": ["gpt-5"],
+            "allowedApiKeyIds": ["gk-b", " gk-a ", "gk-a"]
+        })),
+        trace: None,
+    };
+    let create_resp = post_rpc(
+        &create_server.addr,
+        &serde_json::to_string(&create_req).expect("serialize aggregate api create"),
+    );
+    let api_id = create_resp
+        .get("result")
+        .and_then(|value| value.get("id"))
+        .and_then(|value| value.as_str())
+        .expect("created aggregate api id")
+        .to_string();
+
+    let list_server = codexmanager_service::start_one_shot_server().expect("start server");
+    let list_req = JsonRpcRequest {
+        id: 92.into(),
+        method: "aggregateApi/list".to_string(),
+        params: None,
+        trace: None,
+    };
+    let list_resp = post_rpc(
+        &list_server.addr,
+        &serde_json::to_string(&list_req).expect("serialize aggregate api list"),
+    );
+    let created = list_resp["result"]["items"]
+        .as_array()
+        .expect("aggregate api items")
+        .iter()
+        .find(|value| value["id"] == api_id.as_str())
+        .expect("created aggregate api");
+    assert_eq!(
+        created["allowedApiKeyIds"],
+        serde_json::json!(["gk-b", "gk-a"])
+    );
+
+    let update_server = codexmanager_service::start_one_shot_server().expect("start server");
+    let update_req = JsonRpcRequest {
+        id: 93.into(),
+        method: "aggregateApi/update".to_string(),
+        params: Some(serde_json::json!({
+            "id": api_id,
+            "supplierName": "supplier",
+            "allowedApiKeyIds": []
+        })),
+        trace: None,
+    };
+    let update_resp = post_rpc(
+        &update_server.addr,
+        &serde_json::to_string(&update_req).expect("serialize aggregate api update"),
+    );
+    assert_eq!(update_resp["result"]["ok"].as_bool(), Some(true));
+
+    let list_server = codexmanager_service::start_one_shot_server().expect("start server");
+    let list_resp = post_rpc(
+        &list_server.addr,
+        &serde_json::to_string(&list_req).expect("serialize aggregate api list"),
+    );
+    let updated = list_resp["result"]["items"]
+        .as_array()
+        .expect("aggregate api items")
+        .iter()
+        .find(|value| value["id"] == api_id.as_str())
+        .expect("updated aggregate api");
+    assert_eq!(updated["allowedApiKeyIds"], serde_json::json!([]));
 }

@@ -147,6 +147,7 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         sub2api_account_id: None,
         active_time_start: None,
         active_time_end: None,
+        allowed_api_key_ids: Vec::new(),
     };
     storage
         .insert_aggregate_api(&aggregate_api)
@@ -214,6 +215,32 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         .expect("aggregate api exists after clearing time");
     assert_eq!(cleared_time.active_time_start, None);
     assert_eq!(cleared_time.active_time_end, None);
+
+    assert!(cleared_time.allowed_api_key_ids.is_empty());
+    storage
+        .update_aggregate_api_allowed_api_key_ids(
+            "agg-models-1",
+            &[
+                "gk_1".to_string(),
+                " gk_1 ".to_string(),
+                "gk_2".to_string(),
+            ],
+        )
+        .expect("update aggregate api allowed api key ids");
+    let updated_keys = storage
+        .find_aggregate_api_by_id("agg-models-1")
+        .expect("find aggregate api after allowed keys update")
+        .expect("aggregate api exists after allowed keys update");
+    assert_eq!(updated_keys.allowed_api_key_ids, vec!["gk_1", "gk_2"]);
+
+    storage
+        .update_aggregate_api_allowed_api_key_ids("agg-models-1", &[])
+        .expect("clear aggregate api allowed api key ids");
+    let cleared_keys = storage
+        .find_aggregate_api_by_id("agg-models-1")
+        .expect("find aggregate api after cleared keys update")
+        .expect("aggregate api exists after cleared keys update");
+    assert!(cleared_keys.allowed_api_key_ids.is_empty());
 }
 
 #[test]
@@ -242,6 +269,7 @@ fn storage_aggregate_api_multi_secrets_roundtrip() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert aggregate api");
 
@@ -293,6 +321,7 @@ fn storage_aggregate_api_multi_secrets_roundtrip() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert legacy aggregate api");
     storage
@@ -333,6 +362,7 @@ fn storage_aggregate_api_list_uses_created_at_as_tiebreaker() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert older aggregate api");
 
@@ -358,6 +388,7 @@ fn storage_aggregate_api_list_uses_created_at_as_tiebreaker() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert newer aggregate api");
 

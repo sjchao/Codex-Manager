@@ -29,7 +29,7 @@ import { accountClient } from "@/lib/api/account-client";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
 import { useAppStore } from "@/lib/store/useAppStore";
 import { useRuntimeCapabilities } from "@/hooks/useRuntimeCapabilities";
-import { AggregateApi, Sub2ApiAccount } from "@/types";
+import { AggregateApi, ApiKey, Sub2ApiAccount } from "@/types";
 
 const AGGREGATE_API_PROVIDER_LABELS: Record<string, string> = {
   codex: "Codex",
@@ -107,6 +107,8 @@ export function AggregateApiModal({
   const [activeTimeEnabled, setActiveTimeEnabled] = useState(false);
   const [activeTimeStart, setActiveTimeStart] = useState("23:00");
   const [activeTimeEnd, setActiveTimeEnd] = useState("07:30");
+  const [allowedApiKeyIds, setAllowedApiKeyIds] = useState<string[]>([]);
+  const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
   const [requestCompression, setRequestCompression] = useState<
     "off" | "gzip" | "zstd"
   >("off");
@@ -201,6 +203,7 @@ export function AggregateApiModal({
     setActiveTimeEnabled(Boolean(nextActiveTimeStart && nextActiveTimeEnd));
     setActiveTimeStart(nextActiveTimeStart || "23:00");
     setActiveTimeEnd(nextActiveTimeEnd || "07:30");
+    setAllowedApiKeyIds(aggregateApi?.allowedApiKeyIds || []);
     setRequestCompression(
       aggregateApi?.requestCompression === "gzip" ||
         aggregateApi?.requestCompression === "zstd"
@@ -214,6 +217,7 @@ export function AggregateApiModal({
     setApiKeyRows([createApiKeyRow()]);
     if (open && isServiceReady) {
       void accountClient.listSub2Api().then(setSub2apiAccounts).catch(() => setSub2apiAccounts([]));
+      void accountClient.listApiKeys().then(setApiKeys).catch(() => setApiKeys([]));
       if (aggregateApi?.id && nextAuthType === "apikey") {
         // 回填已保存的多个密钥，便于增删改；读取失败时保持空白行。
         void accountClient
@@ -344,6 +348,16 @@ export function AggregateApiModal({
       keys.push(value);
     }
     return keys;
+  };
+
+  const toggleAllowedApiKey = (keyId: string, checked: boolean) => {
+    setAllowedApiKeyIds((current) =>
+      checked
+        ? current.includes(keyId)
+          ? current
+          : [...current, keyId]
+        : current.filter((id) => id !== keyId)
+    );
   };
 
   const refreshModelCatalog = async () => {
@@ -510,6 +524,7 @@ export function AggregateApiModal({
           activeTimeStart: activeTimeEnabled ? activeTimeStart : "",
           activeTimeEnd: activeTimeEnabled ? activeTimeEnd : "",
           requestCompression,
+          allowedApiKeyIds,
         });
         toast.success("聚合 API 已更新");
         await Promise.all([
@@ -541,6 +556,7 @@ export function AggregateApiModal({
         activeTimeStart: activeTimeEnabled ? activeTimeStart : "",
         activeTimeEnd: activeTimeEnabled ? activeTimeEnd : "",
         requestCompression,
+        allowedApiKeyIds,
       });
       setGeneratedKey(result.key);
       toast.success("聚合 API 已创建");
@@ -962,6 +978,54 @@ export function AggregateApiModal({
                 <p className="text-[11px] leading-4 text-muted-foreground">
                   仅对大于 64KB 的请求体压缩；rayinai、xmapi 已验证支持，DeepSeek 不支持。上游拒绝压缩时自动回退明文重试。
                 </p>
+              </div>
+
+              <div className="grid gap-3 rounded-xl border border-border/60 bg-muted/20 p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <Label className="text-sm">限定平台密钥（可选）</Label>
+                    <p className="text-[11px] text-muted-foreground">
+                      勾选后仅这些平台密钥可以路由到该聚合 API，其他平台密钥的模型列表与轮转都不会包含它；不勾选表示对所有平台密钥开放。
+                    </p>
+                  </div>
+                </div>
+                {apiKeys.length > 0 ? (
+                  <div className="grid max-h-44 grid-cols-6 gap-1 overflow-y-auto rounded-md border border-border/60 p-2">
+                    {apiKeys.map((key) => {
+                      const checked = allowedApiKeyIds.includes(key.id);
+                      const label = key.name?.trim() || key.groupName?.trim() || key.id;
+                      return (
+                        <label
+                          key={key.id}
+                          className="flex min-w-0 items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-muted/50"
+                        >
+                          <Checkbox
+                            checked={checked}
+                            disabled={!isServiceReady}
+                            onCheckedChange={(value) =>
+                              toggleAllowedApiKey(key.id, Boolean(value))
+                            }
+                          />
+                          <span
+                            className="truncate text-xs"
+                            title={`${label}\n${key.id}`}
+                          >
+                            {label}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-md border border-dashed border-border/60 px-3 py-2 text-xs text-muted-foreground">
+                    暂无平台密钥
+                  </div>
+                )}
+                {allowedApiKeyIds.length > 0 ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    仅对已勾选的 {allowedApiKeyIds.length} 个平台密钥开放。
+                  </p>
+                ) : null}
               </div>
 
               <div className="grid gap-3 rounded-xl border border-border/60 bg-muted/20 p-3">

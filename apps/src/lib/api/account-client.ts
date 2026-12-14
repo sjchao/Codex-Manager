@@ -130,6 +130,7 @@ interface AggregateApiPayload {
   sub2apiAccountId?: string | null;
   activeTimeStart?: string | null;
   activeTimeEnd?: string | null;
+  allowedApiKeyIds?: string[] | null;
 }
 
 const MAX_IMPORT_RPC_BODY_BYTES = 4 * 1024 * 1024;
@@ -506,6 +507,7 @@ export const accountClient = {
             : null,
         activeTimeEnd:
           typeof params.activeTimeEnd === "string" ? params.activeTimeEnd : null,
+        allowedApiKeyIds: params.allowedApiKeyIds ?? null,
       })
     );
     return normalizeAggregateApiCreateResult(result);
@@ -544,6 +546,7 @@ export const accountClient = {
             : null,
         activeTimeEnd:
           typeof params.activeTimeEnd === "string" ? params.activeTimeEnd : null,
+        allowedApiKeyIds: params.allowedApiKeyIds ?? null,
       })
     ),
   deleteAggregateApi: (apiId: string) =>

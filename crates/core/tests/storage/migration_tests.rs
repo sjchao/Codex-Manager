@@ -309,6 +309,9 @@ fn init_tracks_schema_migrations_and_is_idempotent() {
         .has_column("api_keys", "excluded_aggregate_api_ids_json")
         .expect("check api_keys.excluded_aggregate_api_ids_json"));
     assert!(storage
+        .has_column("aggregate_apis", "allowed_api_key_ids_json")
+        .expect("check aggregate_apis.allowed_api_key_ids_json"));
+    assert!(storage
         .has_column("request_token_daily_stats", "actual_cost_usd")
         .expect("check request_token_daily_stats.actual_cost_usd"));
     assert!(!storage

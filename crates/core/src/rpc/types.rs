@@ -447,6 +447,9 @@ pub struct AggregateApiSummary {
     pub active_time_start: Option<String>,
     #[serde(default)]
     pub active_time_end: Option<String>,
+    /// 仅开放给这些平台密钥；为空表示对所有平台密钥开放。
+    #[serde(default)]
+    pub allowed_api_key_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

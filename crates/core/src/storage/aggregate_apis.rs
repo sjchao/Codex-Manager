@@ -27,7 +27,8 @@ const AGGREGATE_API_SELECT_SQL: &str = "SELECT
     active_time_start,
     active_time_end,
     request_compression,
-    model_mapping_json
+    model_mapping_json,
+    allowed_api_key_ids_json
  FROM aggregate_apis";
 
 impl Storage {
@@ -65,8 +66,9 @@ impl Storage {
                 active_time_start,
                 active_time_end,
                 request_compression,
-                model_mapping_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                model_mapping_json,
+                allowed_api_key_ids_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 &api.id,
                 &api.provider_type,
@@ -88,6 +90,7 @@ impl Storage {
                 &api.active_time_end,
                 &api.request_compression,
                 serialize_model_mapping(&api.model_mapping),
+                serialize_allowed_api_key_ids(&api.allowed_api_key_ids),
             ],
         )?;
         Ok(())
@@ -298,6 +301,24 @@ impl Storage {
         self.conn.execute(
             "UPDATE aggregate_apis SET model_mapping_json = ?1, updated_at = ?2 WHERE id = ?3",
             (serialize_model_mapping(model_mapping), now_ts(), api_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn update_aggregate_api_allowed_api_key_ids(
+        &self,
+        api_id: &str,
+        allowed_api_key_ids: &[String],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE aggregate_apis
+             SET allowed_api_key_ids_json = ?1, updated_at = ?2
+             WHERE id = ?3",
+            (
+                serialize_allowed_api_key_ids(allowed_api_key_ids),
+                now_ts(),
+                api_id,
+            ),
         )?;
         Ok(())
     }
@@ -564,7 +585,8 @@ impl Storage {
                 active_time_start TEXT,
                 active_time_end TEXT,
                 request_compression TEXT,
-                model_mapping_json TEXT NOT NULL DEFAULT '{}'
+                model_mapping_json TEXT NOT NULL DEFAULT '{}',
+                allowed_api_key_ids_json TEXT NOT NULL DEFAULT '[]'
             )",
             [],
         )?;
@@ -591,6 +613,7 @@ impl Storage {
         self.ensure_aggregate_api_active_time_columns()?;
         self.ensure_aggregate_api_request_compression_column()?;
         self.ensure_aggregate_api_model_mapping_column()?;
+        self.ensure_aggregate_api_allowed_api_key_ids_column()?;
         self.conn.execute(
             "UPDATE aggregate_apis
              SET provider_type = COALESCE(NULLIF(TRIM(provider_type), ''), 'codex')
@@ -633,6 +656,14 @@ impl Storage {
             "aggregate_apis",
             "model_mapping_json",
             "TEXT NOT NULL DEFAULT '{}'",
+        )
+    }
+
+    pub(super) fn ensure_aggregate_api_allowed_api_key_ids_column(&self) -> Result<()> {
+        self.ensure_column(
+            "aggregate_apis",
+            "allowed_api_key_ids_json",
+            "TEXT NOT NULL DEFAULT '[]'",
         )
     }
 
@@ -1105,6 +1136,7 @@ fn map_aggregate_api_row(row: &Row<'_>) -> Result<AggregateApi> {
         active_time_end: row.get(17)?,
         request_compression: row.get(18)?,
         model_mapping: parse_model_mapping(row.get::<_, Option<String>>(19)?),
+        allowed_api_key_ids: parse_allowed_api_key_ids(row.get::<_, Option<String>>(20)?.as_deref()),
     })
 }
 
@@ -1144,4 +1176,30 @@ fn parse_model_mapping(value: Option<String>) -> BTreeMap<String, String> {
 
 fn serialize_model_mapping(mapping: &BTreeMap<String, String>) -> String {
     to_string(mapping).expect("serialize model mapping")
+}
+
+fn parse_allowed_api_key_ids(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(items) = from_str::<Vec<String>>(raw) else {
+        return Vec::new();
+    };
+    normalize_allowed_api_key_ids(items.as_slice())
+}
+
+fn serialize_allowed_api_key_ids(items: &[String]) -> String {
+    to_string(&normalize_allowed_api_key_ids(items)).expect("serialize allowed api key ids")
+}
+
+pub fn normalize_allowed_api_key_ids(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let id = item.trim();
+        if id.is_empty() || out.iter().any(|existing: &String| existing == id) {
+            continue;
+        }
+        out.push(id.to_string());
+    }
+    out
 }

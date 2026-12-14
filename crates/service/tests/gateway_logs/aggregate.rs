@@ -87,6 +87,7 @@ fn aggregate_upstream_round_robins_multiple_secrets() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert aggregate api");
     storage
@@ -176,6 +177,7 @@ fn aggregate_upstream_request_forces_identity_accept_encoding() {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert aggregate api");
     storage
@@ -239,6 +241,7 @@ fn insert_compression_aggregate_api(
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         })
         .expect("insert aggregate api");
     storage

@@ -128,15 +128,26 @@ fn local_minutes_of_day() -> u32 {
     now.hour() * 60 + now.minute()
 }
 
-/// 过滤出可参与轮转的候选；`time_window_blocked` 表示存在仅因可用时间段被排除的供应商。
+fn aggregate_api_open_to_platform_key(api: &AggregateApi, key_id: &str) -> bool {
+    api.allowed_api_key_ids.is_empty()
+        || api
+            .allowed_api_key_ids
+            .iter()
+            .any(|allowed| allowed == key_id)
+}
+
+/// 过滤出可参与轮转的候选；`time_window_blocked` 表示存在仅因可用时间段被排除的供应商，
+/// `key_restricted_blocked` 表示存在仅因限定平台密钥被排除的供应商。
 fn filter_aggregate_api_candidates(
     apis: Vec<AggregateApi>,
     provider_type: &str,
     requested_model: Option<&str>,
     excluded_ids: &[String],
+    key_id: &str,
     minutes_of_day: u32,
-) -> (Vec<AggregateApi>, bool) {
+) -> (Vec<AggregateApi>, bool, bool) {
     let mut time_window_blocked = false;
+    let mut key_restricted_blocked = false;
     let candidates = apis
         .into_iter()
         .filter(|api| {
@@ -144,14 +155,21 @@ fn filter_aggregate_api_candidates(
                 && normalize_provider_type_value(api.provider_type.as_str()) == provider_type
                 && aggregate_api_supports_model(api, requested_model)
                 && !excluded_ids.iter().any(|id| id == &api.id);
-            if matches_rotation && !aggregate_api_within_active_time_window(api, minutes_of_day) {
+            if !matches_rotation {
+                return false;
+            }
+            if !aggregate_api_open_to_platform_key(api, key_id) {
+                key_restricted_blocked = true;
+                return false;
+            }
+            if !aggregate_api_within_active_time_window(api, minutes_of_day) {
                 time_window_blocked = true;
                 return false;
             }
-            matches_rotation
+            true
         })
         .collect::<Vec<_>>();
-    (candidates, time_window_blocked)
+    (candidates, time_window_blocked, key_restricted_blocked)
 }
 
 #[derive(Debug, Deserialize)]
@@ -769,15 +787,17 @@ pub(crate) fn resolve_aggregate_api_rotation_candidates(
 
     let now_minutes = local_minutes_of_day();
     // 中文注释：可用时间段外的供应商（如夜间分组）同样不参与本次轮转。
-    let (mut candidates, time_window_blocked) = filter_aggregate_api_candidates(
-        storage
-            .list_aggregate_apis()
-            .map_err(|err| err.to_string())?,
-        provider_type,
-        requested_model,
-        excluded_ids.as_slice(),
-        now_minutes,
-    );
+    let (mut candidates, time_window_blocked, key_restricted_blocked) =
+        filter_aggregate_api_candidates(
+            storage
+                .list_aggregate_apis()
+                .map_err(|err| err.to_string())?,
+            provider_type,
+            requested_model,
+            excluded_ids.as_slice(),
+            key_id,
+            now_minutes,
+        );
     candidates = normalize_candidate_order(candidates);
 
     if let Some(api_id) = aggregate_api_id
@@ -793,6 +813,7 @@ pub(crate) fn resolve_aggregate_api_rotation_candidates(
                 && preferred_provider == provider_type
                 && aggregate_api_supports_model(&preferred, requested_model)
                 && !excluded_ids.iter().any(|id| id == &preferred.id)
+                && aggregate_api_open_to_platform_key(&preferred, key_id)
                 && aggregate_api_within_active_time_window(&preferred, now_minutes)
             {
                 candidates.retain(|api| api.id != preferred.id);
@@ -808,6 +829,9 @@ pub(crate) fn resolve_aggregate_api_rotation_candidates(
         );
         if !excluded_ids.is_empty() {
             message.push_str("; excluded by platform key");
+        }
+        if key_restricted_blocked {
+            message.push_str("; restricted to specific platform keys");
         }
         if time_window_blocked {
             message.push_str("; outside active time window");
@@ -1502,6 +1526,7 @@ mod bridge_tests {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         }
     }
 
@@ -1698,6 +1723,7 @@ mod tests {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         }
     }
 
@@ -1884,21 +1910,23 @@ mod tests {
         day.provider_type = "codex".to_string();
 
         let apis = vec![night, day];
-        let (candidates, blocked) = filter_aggregate_api_candidates(
+        let (candidates, blocked, _) = filter_aggregate_api_candidates(
             apis.clone(),
             "codex",
             Some("claude-haiku-4-5-20251001"),
             &[],
+            "gk-test",
             2 * 60,
         );
         assert!(!blocked);
         assert_eq!(candidates.len(), 2);
 
-        let (candidates, blocked) = filter_aggregate_api_candidates(
+        let (candidates, blocked, _) = filter_aggregate_api_candidates(
             apis,
             "codex",
             Some("claude-haiku-4-5-20251001"),
             &[],
+            "gk-test",
             12 * 60,
         );
         assert!(blocked);
@@ -2119,5 +2147,76 @@ mod tests {
         )
         .expect_err("all suppliers excluded");
         assert!(err.contains("excluded by platform key"));
+    }
+
+    #[test]
+    fn aggregate_rotation_restricts_suppliers_to_allowed_platform_keys() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        storage.init().expect("init storage");
+
+        let mut restricted = aggregate_api_with_action(None);
+        restricted.id = "agg-restricted".to_string();
+        restricted.provider_type = "codex".to_string();
+        restricted.supported_models = vec!["gpt-5.6-terra".to_string()];
+        restricted.allowed_api_key_ids = vec!["gk-allowed".to_string()];
+        storage
+            .insert_aggregate_api(&restricted)
+            .expect("insert restricted supplier");
+
+        let mut open = aggregate_api_with_action(None);
+        open.id = "agg-open".to_string();
+        open.provider_type = "codex".to_string();
+        open.supported_models = vec!["gpt-5.6-terra".to_string()];
+        storage
+            .insert_aggregate_api(&open)
+            .expect("insert open supplier");
+
+        // 未在名单内的平台密钥只能命中的开放供应商，即使优选指向受限供应商也不生效。
+        let candidates = resolve_aggregate_api_rotation_candidates(
+            &storage,
+            "openai_compat",
+            Some("gpt-5.6-terra"),
+            Some("agg-restricted"),
+            "gk-other",
+        )
+        .expect("resolve candidates for other key");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agg-open"]
+        );
+
+        // 名单内的平台密钥可以命中受限供应商，并保留优选顺序。
+        let candidates = resolve_aggregate_api_rotation_candidates(
+            &storage,
+            "openai_compat",
+            Some("gpt-5.6-terra"),
+            Some("agg-restricted"),
+            "gk-allowed",
+        )
+        .expect("resolve candidates for allowed key");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agg-restricted", "agg-open"]
+        );
+
+        // 仅剩受限供应商时，其他平台密钥得到明确错误提示。
+        storage
+            .update_aggregate_api_status("agg-open", "disabled")
+            .expect("disable open supplier");
+        let err = resolve_aggregate_api_rotation_candidates(
+            &storage,
+            "openai_compat",
+            Some("gpt-5.6-terra"),
+            None,
+            "gk-other",
+        )
+        .expect_err("restricted supplier not available");
+        assert!(err.contains("restricted to specific platform keys"));
     }
 }

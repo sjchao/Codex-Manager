@@ -71,6 +71,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let request_compression = super::string_param(req, "requestCompression");
             let model_mapping = model_mapping_param(req);
             let keys = super::string_array_param(req, "keys");
+            let allowed_api_key_ids = super::string_array_param(req, "allowedApiKeyIds");
             super::value_or_error(create_aggregate_api(
                 url,
                 key,
@@ -91,6 +92,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 request_compression,
                 model_mapping,
                 keys,
+                allowed_api_key_ids,
             ))
         }
         "aggregateApi/update" => {
@@ -118,6 +120,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
             let request_compression = super::string_param(req, "requestCompression");
             let model_mapping = model_mapping_param(req);
             let keys = super::string_array_param(req, "keys");
+            let allowed_api_key_ids = super::string_array_param(req, "allowedApiKeyIds");
             super::ok_or_error(update_aggregate_api(
                 api_id,
                 url,
@@ -139,6 +142,7 @@ pub(super) fn try_handle(req: &JsonRpcRequest) -> Option<JsonRpcResponse> {
                 request_compression,
                 model_mapping,
                 keys,
+                allowed_api_key_ids,
             ))
         }
         "aggregateApi/readSecret" => {

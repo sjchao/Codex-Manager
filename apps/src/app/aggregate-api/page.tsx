@@ -797,6 +797,16 @@ export default function AggregateApiPage() {
                                   {`${api.activeTimeStart}~${api.activeTimeEnd}`}
                                 </Badge>
                               ) : null}
+                              {api.allowedApiKeyIds.length > 0 ? (
+                                <Badge
+                                  variant="outline"
+                                  className="w-fit gap-1 border-amber-500/30 text-[10px] font-normal text-amber-600 dark:text-amber-400"
+                                  title={`仅对指定平台密钥开放：\n${api.allowedApiKeyIds.join("\n")}`}
+                                >
+                                  <ShieldCheck className="h-3 w-3" />
+                                  {`限定 ${api.allowedApiKeyIds.length} 个平台密钥`}
+                                </Badge>
+                              ) : null}
                               {displayedModels.length > 0 ? (
                                 displayedModels.map((model) => (
                                   <Badge

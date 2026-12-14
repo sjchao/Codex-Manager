@@ -56,6 +56,7 @@ pub async fn service_aggregate_api_create(
     request_compression: Option<String>,
     model_mapping: Option<serde_json::Value>,
     keys: Option<Vec<String>>,
+    allowed_api_key_ids: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let params = serde_json::json!({
         "providerType": provider_type,
@@ -65,6 +66,7 @@ pub async fn service_aggregate_api_create(
         "url": url,
         "key": key,
         "keys": keys,
+        "allowedApiKeyIds": allowed_api_key_ids,
         "authType": auth_type,
         "authCustomEnabled": auth_custom_enabled,
         "authParams": auth_params,
@@ -121,6 +123,7 @@ pub async fn service_aggregate_api_update(
     request_compression: Option<String>,
     model_mapping: Option<serde_json::Value>,
     keys: Option<Vec<String>>,
+    allowed_api_key_ids: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
     let params = serde_json::json!({
         "id": id,
@@ -131,6 +134,7 @@ pub async fn service_aggregate_api_update(
         "url": url,
         "key": key,
         "keys": keys,
+        "allowedApiKeyIds": allowed_api_key_ids,
         "authType": auth_type,
         "authCustomEnabled": auth_custom_enabled,
         "authParams": auth_params,

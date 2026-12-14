@@ -2,7 +2,9 @@ use codexmanager_core::rpc::types::{
     AggregateApiCreateResult, AggregateApiModelCatalogResult, AggregateApiSecretResult,
     AggregateApiSummary, AggregateApiTestResult,
 };
-use codexmanager_core::storage::{normalize_supported_models, now_ts, AggregateApi};
+use codexmanager_core::storage::{
+    normalize_allowed_api_key_ids, normalize_supported_models, now_ts, AggregateApi,
+};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -349,6 +351,7 @@ mod tests {
             sub2api_account_id: None,
             active_time_start: None,
             active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
         }
     }
 
@@ -1886,6 +1889,7 @@ pub(crate) fn list_aggregate_apis() -> Result<Vec<AggregateApiSummary>, String> 
             today_cache_hit_rate,
             active_time_start: item.active_time_start,
             active_time_end: item.active_time_end,
+            allowed_api_key_ids: item.allowed_api_key_ids,
         }
         })
         .collect())
@@ -1922,11 +1926,15 @@ pub(crate) fn create_aggregate_api(
     request_compression: Option<String>,
     model_mapping: Option<serde_json::Value>,
     keys: Option<Vec<String>>,
+    allowed_api_key_ids: Option<Vec<String>>,
 ) -> Result<AggregateApiCreateResult, String> {
     let storage = open_storage().ok_or_else(|| "storage unavailable".to_string())?;
     let normalized_provider_type = normalize_provider_type(provider_type)?;
     let (active_time_start, active_time_end) =
         normalize_active_time_range(active_time_start, active_time_end)?;
+    let normalized_allowed_api_key_ids = normalize_allowed_api_key_ids(
+        allowed_api_key_ids.unwrap_or_default().as_slice(),
+    );
     let normalized_request_compression = normalize_request_compression(request_compression)?;
     let normalized_model_mapping = normalize_model_mapping(model_mapping)?;
     let normalized_supported_models = normalize_supported_models(
@@ -1997,6 +2005,7 @@ pub(crate) fn create_aggregate_api(
         sub2api_account_id: normalized_sub2api_account_id.map(str::to_string),
         active_time_start,
         active_time_end,
+        allowed_api_key_ids: normalized_allowed_api_key_ids,
     };
     storage
         .insert_aggregate_api(&record)
@@ -2050,6 +2059,7 @@ pub(crate) fn update_aggregate_api(
     request_compression: Option<String>,
     model_mapping: Option<serde_json::Value>,
     keys: Option<Vec<String>>,
+    allowed_api_key_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
     if api_id.is_empty() {
         return Err("aggregate api id required".to_string());
@@ -2134,6 +2144,13 @@ pub(crate) fn update_aggregate_api(
         let normalized = normalize_model_mapping(model_mapping)?;
         storage
             .update_aggregate_api_model_mapping(api_id, &normalized)
+            .map_err(|err| err.to_string())?;
+    }
+
+    if let Some(allowed_api_key_ids) = allowed_api_key_ids {
+        let normalized = normalize_allowed_api_key_ids(allowed_api_key_ids.as_slice());
+        storage
+            .update_aggregate_api_allowed_api_key_ids(api_id, normalized.as_slice())
             .map_err(|err| err.to_string())?;
     }
 
