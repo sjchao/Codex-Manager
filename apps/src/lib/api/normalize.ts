@@ -9,6 +9,7 @@ import {
   AggregateApiModelCatalogResult,
   AggregateApiSecretResult,
   AggregateApiTestResult,
+  AggregateModelMapping,
   ApiKey,
   ApiKeyCreateResult,
   ApiKeyUsageStat,
@@ -571,6 +572,42 @@ export function normalizeApiKeyCreateResult(payload: unknown): ApiKeyCreateResul
 }
 
 /**
+ * 函数 `normalizeModelMappings`
+ *
+ * 作者: gaohongshun
+ *
+ * 时间: 2026-12-16
+ *
+ * # 参数
+ * - payload: 参数 payload
+ *
+ * # 返回
+ * 返回函数执行结果
+ */
+function normalizeModelMappings(payload: unknown): AggregateModelMapping[] {
+  if (Array.isArray(payload)) {
+    return payload
+      .map((item) => {
+        const source = asObject(item);
+        return {
+          upstream: asString(source.upstream).trim(),
+          exposed: asString(source.exposed).trim(),
+          showOriginal: asBoolean(source.showOriginal ?? source.show_original),
+        };
+      })
+      .filter((entry) => entry.upstream && entry.exposed);
+  }
+  // 兼容旧版 {"上游ID": "对外名"} 对象格式
+  return Object.entries(asObject(payload))
+    .map(([upstream, exposed]) => ({
+      upstream: upstream.trim(),
+      exposed: asString(exposed).trim(),
+      showOriginal: false,
+    }))
+    .filter((entry) => entry.upstream && entry.exposed);
+}
+
+/**
  * 函数 `normalizeAggregateApi`
  *
  * 作者: gaohongshun
@@ -594,12 +631,8 @@ export function normalizeAggregateApi(item: unknown): AggregateApi | null {
     supportedModels: asArray(source.supportedModels ?? source.supported_models)
       .map((model) => asString(model).trim())
       .filter(Boolean),
-    modelMapping: Object.fromEntries(
-      Object.entries(
-        asObject(source.modelMapping ?? source.model_mapping)
-      )
-        .map(([upstream, exposed]) => [upstream.trim(), asString(exposed).trim()] as const)
-        .filter(([upstream, exposed]) => upstream && exposed)
+    modelMapping: normalizeModelMappings(
+      source.modelMapping ?? source.model_mapping
     ),
     supplierName: asString(source.supplierName ?? source.supplier_name) || null,
     sort: asInteger(source.sort ?? source.priority, 0, 0),

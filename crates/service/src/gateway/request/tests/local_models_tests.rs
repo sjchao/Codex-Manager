@@ -133,3 +133,74 @@ fn collect_aggregate_api_model_options_respects_allowed_platform_keys() {
         vec!["gpt-open", "gpt-restricted"]
     );
 }
+
+#[test]
+fn collect_aggregate_api_model_options_applies_mapping_and_show_original() {
+    use codexmanager_core::storage::{AggregateApi, AggregateModelMapping, Storage};
+
+    let storage = Storage::open_in_memory().expect("open storage");
+    storage.init().expect("init storage");
+
+    storage
+        .insert_aggregate_api(&AggregateApi {
+            id: "agg-mapping-list".to_string(),
+            provider_type: "codex".to_string(),
+            supported_models: vec![
+                "DeepSeek-V4.1-Flash-1017".to_string(),
+                "Hidden-Raw-Model".to_string(),
+                "lower-model".to_string(),
+                "LOWER-MODEL".to_string(),
+            ],
+            model_mapping: vec![
+                AggregateModelMapping {
+                    upstream: "DeepSeek-V4.1-Flash-1017".to_string(),
+                    exposed: "deepseek-flash".to_string(),
+                    show_original: true,
+                },
+                AggregateModelMapping {
+                    upstream: "DeepSeek-V4.1-Flash-1017".to_string(),
+                    exposed: "deepseek-chat".to_string(),
+                    show_original: false,
+                },
+                AggregateModelMapping {
+                    upstream: "Hidden-Raw-Model".to_string(),
+                    exposed: "hidden-alias".to_string(),
+                    show_original: false,
+                },
+            ],
+            supplier_name: Some("mapping".to_string()),
+            sort: 0,
+            url: "https://aggregate.example.com/v1".to_string(),
+            auth_type: "apikey".to_string(),
+            auth_params_json: None,
+            request_compression: None,
+            action: None,
+            status: "active".to_string(),
+            created_at: 0,
+            updated_at: 0,
+            last_test_at: None,
+            last_test_status: None,
+            last_test_error: None,
+            sub2api_account_id: None,
+            active_time_start: None,
+            active_time_end: None,
+            allowed_api_key_ids: Vec::new(),
+        })
+        .expect("insert mapped supplier");
+
+    let models = collect_aggregate_api_model_options(&storage, Some("codex"), &[], None);
+    assert_eq!(
+        models
+            .iter()
+            .map(|item| item.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "deepseek-flash",
+            "deepseek-chat",
+            "DeepSeek-V4.1-Flash-1017",
+            "hidden-alias",
+            "lower-model",
+            "LOWER-MODEL",
+        ]
+    );
+}

@@ -967,10 +967,7 @@ pub fn normalize_allowed_models(items: &[String]) -> Vec<String> {
         if slug.is_empty() {
             continue;
         }
-        if out
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(slug))
-        {
+        if out.iter().any(|existing: &String| existing == slug) {
             continue;
         }
         out.push(slug.to_string());

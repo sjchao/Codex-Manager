@@ -86,9 +86,7 @@ fn ensure_anthropic_model_is_listed(
     };
 
     let items = serde_json::from_str::<Vec<ModelOption>>(&cache.items_json).unwrap_or_default();
-    let found = items
-        .iter()
-        .any(|item| item.slug.trim().eq_ignore_ascii_case(model));
+    let found = items.iter().any(|item| item.slug.trim() == model);
     if found {
         Ok(())
     } else {
@@ -125,7 +123,7 @@ fn ensure_api_key_allows_model(
     let allowed = api_key
         .allowed_models
         .iter()
-        .any(|item| item.trim().eq_ignore_ascii_case(model));
+        .any(|item| item.trim() == model);
     if allowed {
         Ok(())
     } else {

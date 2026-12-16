@@ -1,4 +1,5 @@
 use rusqlite::{Connection, Result};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -253,13 +254,25 @@ pub struct ApiKey {
     pub last_used_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateModelMapping {
+    /// 上游模型ID
+    pub upstream: String,
+    /// 对外模型名
+    pub exposed: String,
+    /// 是否在模型列表同时显示原始上游ID
+    #[serde(default)]
+    pub show_original: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AggregateApi {
     pub id: String,
     pub provider_type: String,
     pub supported_models: Vec<String>,
-    /// 上游模型ID -> 对外模型名；转发时按对外名匹配并替换为上游ID。
-    pub model_mapping: std::collections::BTreeMap<String, String>,
+    /// 模型映射条目（上游模型ID -> 对外模型名），匹配严格区分大小写。
+    pub model_mapping: Vec<AggregateModelMapping>,
     pub supplier_name: Option<String>,
     pub sort: i64,
     pub url: String,

@@ -26,6 +26,7 @@ import {
   AggregateApiSecretResult,
   AggregateApiTestResult,
   AggregateApiUsageSummary,
+  AggregateModelMapping,
   ApiKey,
   ApiKeyCreateResult,
   ApiKeyUsageStat,
@@ -113,7 +114,7 @@ interface ApiKeyPayload {
 interface AggregateApiPayload {
   providerType?: string | null;
   supportedModels?: string[] | null;
-  modelMapping?: Record<string, string> | null;
+  modelMapping?: AggregateModelMapping[] | null;
   supplierName?: string | null;
   sort?: number | null;
   url?: string | null;

@@ -2348,7 +2348,7 @@ fn rpc_apikey_allowed_models_create_and_update() {
         .expect("created api key");
     assert_eq!(
         created["allowedModels"],
-        serde_json::json!(["gpt-5", "gpt-5-mini"])
+        serde_json::json!(["gpt-5", "GPT-5", "gpt-5-mini"])
     );
 
     let update_server = codexmanager_service::start_one_shot_server().expect("start server");

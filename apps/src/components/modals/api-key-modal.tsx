@@ -118,11 +118,9 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
   const toggleAllowedModel = (slug: string, checked: boolean) => {
     setAllowedModels((current) => {
       if (checked) {
-        return current.some((item) => item.toLowerCase() === slug.toLowerCase())
-          ? current
-          : [...current, slug];
+        return current.includes(slug) ? current : [...current, slug];
       }
-      return current.filter((item) => item.toLowerCase() !== slug.toLowerCase());
+      return current.filter((item) => item !== slug);
     });
   };
 
@@ -358,9 +356,7 @@ export function ApiKeyModal({ open, onOpenChange, apiKey }: ApiKeyModalProps) {
                 {restrictionModelSlugs.length > 0 ? (
                   <div className="grid max-h-44 gap-1 overflow-y-auto rounded-md border border-border/60 p-2 sm:grid-cols-3">
                     {restrictionModelSlugs.map((slug) => {
-                      const checked = allowedModels.some(
-                        (item) => item.toLowerCase() === slug.toLowerCase(),
-                      );
+                      const checked = allowedModels.includes(slug);
                       return (
                         <label
                           key={slug}

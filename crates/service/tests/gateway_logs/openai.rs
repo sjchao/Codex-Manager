@@ -1937,7 +1937,10 @@ fn aggregate_api_models_return_the_enabled_supported_model_union() {
         .iter()
         .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
         .collect::<Vec<_>>();
-    assert_eq!(ids, vec!["gpt-5.6-terra", "gpt-image2", "sora-2"]);
+    assert_eq!(
+        ids,
+        vec!["GPT-IMAGE2", "gpt-5.6-terra", "gpt-image2", "sora-2"]
+    );
 }
 
 /// 函数 `apikey_models_refresh_includes_client_version_query`

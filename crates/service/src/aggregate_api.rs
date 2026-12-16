@@ -4,6 +4,7 @@ use codexmanager_core::rpc::types::{
 };
 use codexmanager_core::storage::{
     normalize_allowed_api_key_ids, normalize_supported_models, now_ts, AggregateApi,
+    AggregateModelMapping,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -147,41 +148,54 @@ fn normalize_request_compression(value: Option<String>) -> Result<String, String
     }
 }
 
-/// 模型映射为「上游模型ID -> 对外模型名」；转发时客户端用对外名请求，
-/// 上游收到的是映射后的 ID。空值/同名映射直接丢弃。
+/// 模型映射条目为「上游模型ID -> 对外模型名」，所有比较严格区分大小写；
+/// 空值/完全同名映射直接丢弃，允许同一上游模型映射到多个对外名（对外名必须唯一），
+/// `showOriginal` 控制是否在模型列表同时显示原始上游ID。
 fn normalize_model_mapping(
     value: Option<serde_json::Value>,
-) -> Result<std::collections::BTreeMap<String, String>, String> {
+) -> Result<Vec<AggregateModelMapping>, String> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(std::collections::BTreeMap::new());
+        return Ok(Vec::new());
     };
-    let Some(object) = value.as_object() else {
-        return Err("modelMapping must be an object".to_string());
+    let entries = if value.is_array() {
+        serde_json::from_value::<Vec<AggregateModelMapping>>(value)
+            .map_err(|_| "invalid modelMapping entries".to_string())?
+    } else if let Some(object) = value.as_object() {
+        // 兼容旧版 {"上游ID": "对外名"} 对象格式。
+        let mut entries = Vec::with_capacity(object.len());
+        for (upstream, exposed) in object {
+            let exposed = exposed
+                .as_str()
+                .ok_or_else(|| "modelMapping values must be strings".to_string())?;
+            entries.push(AggregateModelMapping {
+                upstream: upstream.clone(),
+                exposed: exposed.to_string(),
+                show_original: false,
+            });
+        }
+        entries
+    } else {
+        return Err("modelMapping must be an array".to_string());
     };
-    let mut mapping: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    for (upstream_model, exposed_model) in object {
-        let upstream_model = upstream_model.trim();
-        let Some(exposed_model) = exposed_model.as_str() else {
-            return Err("modelMapping values must be strings".to_string());
-        };
-        let exposed_model = exposed_model.trim();
-        if upstream_model.is_empty() || exposed_model.is_empty() {
+    let mut mapping: Vec<AggregateModelMapping> = Vec::new();
+    for entry in entries {
+        let upstream = entry.upstream.trim().to_string();
+        let exposed = entry.exposed.trim().to_string();
+        if upstream.is_empty() || exposed.is_empty() {
             continue;
         }
-        if upstream_model.eq_ignore_ascii_case(exposed_model) {
+        if upstream == exposed {
             continue;
         }
-        let duplicate = mapping
-            .keys()
-            .any(|existing| existing.eq_ignore_ascii_case(upstream_model))
-            || mapping
-                .values()
-                .any(|existing| existing.eq_ignore_ascii_case(exposed_model));
-        if duplicate {
+        // 一个上游模型可映射多个对外名，但对外名不能重复（否则改写无法确定上游ID）。
+        if mapping.iter().any(|existing| existing.exposed == exposed) {
             continue;
         }
-        mapping.insert(upstream_model.to_string(), exposed_model.to_string());
+        mapping.push(AggregateModelMapping {
+            upstream,
+            exposed,
+            show_original: entry.show_original,
+        });
     }
     Ok(mapping)
 }
@@ -307,7 +321,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use codexmanager_core::storage::{AggregateApi, Storage};
+    use codexmanager_core::storage::{AggregateApi, AggregateModelMapping, Storage};
     use tiny_http::{Header, Response, Server, StatusCode};
 
     use super::{
@@ -364,26 +378,52 @@ mod tests {
     }
 
     #[test]
-    fn model_mapping_normalization_skips_invalid_and_duplicate_entries() {
-        let mapping = normalize_model_mapping(Some(json!({
-            " deepseek41flash1017 ": " deepseek-flash ",
-            "glm-4.6": "GLM-4.6",
-            " ": "skipped",
-            "empty-value": " ",
-        })))
+    fn model_mapping_normalization_handles_entries_and_case_sensitive_duplicates() {
+        let mapping = normalize_model_mapping(Some(json!([
+            { "upstream": " deepseek41flash1017 ", "exposed": " deepseek-flash ", "showOriginal": true },
+            { "upstream": "CaseOnly", "exposed": "caseonly" },
+            { "upstream": "same", "exposed": "same" },
+            { "upstream": "  ", "exposed": "skipped" },
+            { "upstream": "dup-upstream", "exposed": "deepseek-flash" },
+            { "upstream": "deepseek41flash1017", "exposed": "deepseek-chat" }
+        ])))
         .expect("normalize mapping");
-        assert_eq!(mapping.len(), 1);
         assert_eq!(
-            mapping.get("deepseek41flash1017").map(String::as_str),
-            Some("deepseek-flash")
+            mapping,
+            vec![
+                AggregateModelMapping {
+                    upstream: "deepseek41flash1017".to_string(),
+                    exposed: "deepseek-flash".to_string(),
+                    show_original: true,
+                },
+                // 仅大小写不同的映射合法，必须保留
+                AggregateModelMapping {
+                    upstream: "CaseOnly".to_string(),
+                    exposed: "caseonly".to_string(),
+                    show_original: false,
+                },
+                // 同一上游模型映射到第二个对外名（1 对多）必须保留
+                AggregateModelMapping {
+                    upstream: "deepseek41flash1017".to_string(),
+                    exposed: "deepseek-chat".to_string(),
+                    show_original: false,
+                },
+            ]
         );
 
-        let duplicate = normalize_model_mapping(Some(json!({
-            "model-a": "same-alias",
-            "model-b": "SAME-ALIAS",
+        // 兼容旧版对象格式
+        let legacy = normalize_model_mapping(Some(json!({
+            " glm-4.6 ": " glm ",
         })))
-        .expect("normalize duplicate mapping");
-        assert_eq!(duplicate.len(), 1);
+        .expect("normalize legacy mapping");
+        assert_eq!(
+            legacy,
+            vec![AggregateModelMapping {
+                upstream: "glm-4.6".to_string(),
+                exposed: "glm".to_string(),
+                show_original: false,
+            }]
+        );
 
         assert!(normalize_model_mapping(Some(json!("not-an-object"))).is_err());
         assert!(normalize_model_mapping(Some(serde_json::Value::Null))
@@ -481,7 +521,10 @@ mod tests {
 
         let result = refresh_aggregate_api_model_catalog("agg-catalog-refresh")
             .expect("refresh catalog");
-        assert_eq!(result.models, vec!["gpt-image2", "gpt-5.6-terra"]);
+        assert_eq!(
+            result.models,
+            vec!["gpt-image2", "GPT-IMAGE2", "gpt-5.6-terra"]
+        );
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("catalog request"),
@@ -1699,7 +1742,7 @@ fn probe_model_for_aggregate_api(api: &AggregateApi) -> Result<(ModelType, Strin
     if let Some(stored_model) = api
         .supported_models
         .iter()
-        .find(|model| model.eq_ignore_ascii_case(configured_model.as_str()))
+        .find(|model| model.as_str() == configured_model.as_str())
         .cloned()
     {
         return Ok((

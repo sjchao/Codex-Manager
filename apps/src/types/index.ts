@@ -105,12 +105,21 @@ export interface ApiKeyCreateResult {
   key: string;
 }
 
+export interface AggregateModelMapping {
+  /** 上游模型ID */
+  upstream: string;
+  /** 对外模型名 */
+  exposed: string;
+  /** 是否在模型列表同时显示原始上游ID */
+  showOriginal: boolean;
+}
+
 export interface AggregateApi {
   id: string;
   providerType: string;
   supportedModels: string[];
-  /** 上游模型ID -> 对外模型名 */
-  modelMapping: Record<string, string>;
+  /** 模型映射条目（严格区分大小写） */
+  modelMapping: AggregateModelMapping[];
   supplierName: string | null;
   sort: number;
   url: string;

@@ -123,9 +123,7 @@ fn filter_allowed_models(items: Vec<ModelOption>, allowed_models: &[String]) -> 
         .into_iter()
         .filter(|item| {
             let slug = item.slug.trim();
-            allowed_models
-                .iter()
-                .any(|allowed| allowed.trim().eq_ignore_ascii_case(slug))
+            allowed_models.iter().any(|allowed| allowed.trim() == slug)
         })
         .collect()
 }
@@ -202,39 +200,55 @@ fn collect_aggregate_api_model_options(
         }) {
             continue;
         }
-        let mapped_models = api
-            .model_mapping
-            .iter()
-            .map(|(upstream, exposed)| (upstream.to_ascii_lowercase(), exposed.as_str()))
-            .collect::<std::collections::HashMap<_, _>>();
+        let mut mapping_by_upstream: std::collections::HashMap<
+            &str,
+            Vec<&codexmanager_core::storage::AggregateModelMapping>,
+        > = std::collections::HashMap::new();
+        for entry in &api.model_mapping {
+            mapping_by_upstream
+                .entry(entry.upstream.as_str())
+                .or_default()
+                .push(entry);
+        }
         for model in api.supported_models {
             let slug = model.trim();
             if slug.is_empty() {
                 continue;
             }
-            // 已配置映射的上游模型对外展示映射名，未映射的保持原样。
-            let slug = mapped_models
-                .get(slug.to_ascii_lowercase().as_str())
-                .copied()
-                .unwrap_or(slug);
-            if seen.insert(slug.to_ascii_lowercase()) {
-                items.push(ModelOption {
-                    slug: slug.to_string(),
-                    display_name: slug.to_string(),
-                });
+            match mapping_by_upstream.get(slug) {
+                Some(entries) => {
+                    // 一个上游模型可映射多个对外名；任一映射开启开关即保留原始上游ID。
+                    let mut show_original = false;
+                    for entry in entries {
+                        push_model_option(&mut items, &mut seen, entry.exposed.as_str());
+                        show_original = show_original || entry.show_original;
+                    }
+                    if show_original {
+                        push_model_option(&mut items, &mut seen, slug);
+                    }
+                }
+                None => push_model_option(&mut items, &mut seen, slug),
             }
         }
-        for exposed in api.model_mapping.values() {
-            let slug = exposed.trim();
-            if !slug.is_empty() && seen.insert(slug.to_ascii_lowercase()) {
-                items.push(ModelOption {
-                    slug: slug.to_string(),
-                    display_name: slug.to_string(),
-                });
+        for entry in &api.model_mapping {
+            push_model_option(&mut items, &mut seen, entry.exposed.as_str());
+            if entry.show_original {
+                push_model_option(&mut items, &mut seen, entry.upstream.as_str());
             }
         }
     }
     items
+}
+
+fn push_model_option(items: &mut Vec<ModelOption>, seen: &mut HashSet<String>, value: &str) {
+    let slug = value.trim();
+    if slug.is_empty() || !seen.insert(slug.to_string()) {
+        return;
+    }
+    items.push(ModelOption {
+        slug: slug.to_string(),
+        display_name: slug.to_string(),
+    });
 }
 
 /// 函数 `maybe_respond_local_models`

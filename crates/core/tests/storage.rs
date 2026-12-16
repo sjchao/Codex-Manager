@@ -1,6 +1,6 @@
 use codexmanager_core::storage::{
-    now_ts, Account, AggregateApi, ApiKey, Event, RequestLog, RequestTokenStat, Storage, Token,
-    UsageSnapshotRecord,
+    now_ts, Account, AggregateApi, AggregateModelMapping, ApiKey, Event, RequestLog,
+    RequestTokenStat, Storage, Token, UsageSnapshotRecord,
 };
 
 /// 函数 `storage_can_insert_account_and_token`
@@ -127,10 +127,11 @@ fn storage_aggregate_api_supported_models_roundtrip() {
             "gpt-image2".to_string(),
             " ".to_string(),
         ],
-        model_mapping: std::collections::BTreeMap::from([(
-            "deepseek41flash1017".to_string(),
-            "deepseek-flash".to_string(),
-        )]),
+        model_mapping: vec![AggregateModelMapping {
+            upstream: "deepseek41flash1017".to_string(),
+            exposed: "deepseek-flash".to_string(),
+            show_original: true,
+        }],
         supplier_name: Some("aggregate".to_string()),
         sort: 10,
         url: "https://aggregate.example.com/v1".to_string(),
@@ -157,22 +158,28 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         .find_aggregate_api_by_id("agg-models-1")
         .expect("find aggregate api")
         .expect("aggregate api exists");
-    assert_eq!(loaded.supported_models, vec!["gpt-5", "gpt-image2"]);
+    assert_eq!(
+        loaded.supported_models,
+        vec!["gpt-5", "GPT-5", "gpt-image2"],
+        "支持模型去重严格区分大小写"
+    );
     assert_eq!(
         loaded.model_mapping,
-        std::collections::BTreeMap::from([(
-            "deepseek41flash1017".to_string(),
-            "deepseek-flash".to_string(),
-        )])
+        vec![AggregateModelMapping {
+            upstream: "deepseek41flash1017".to_string(),
+            exposed: "deepseek-flash".to_string(),
+            show_original: true,
+        }]
     );
 
     storage
         .update_aggregate_api_model_mapping(
             "agg-models-1",
-            &std::collections::BTreeMap::from([(
-                "glm-4.6".to_string(),
-                "glm".to_string(),
-            )]),
+            &[AggregateModelMapping {
+                upstream: "glm-4.6".to_string(),
+                exposed: "glm".to_string(),
+                show_original: false,
+            }],
         )
         .expect("update aggregate api model mapping");
     let updated_mapping = storage
@@ -180,8 +187,12 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         .expect("find aggregate api after mapping update")
         .expect("aggregate api exists after mapping update");
     assert_eq!(
-        updated_mapping.model_mapping.get("glm-4.6").map(String::as_str),
-        Some("glm")
+        updated_mapping.model_mapping,
+        vec![AggregateModelMapping {
+            upstream: "glm-4.6".to_string(),
+            exposed: "glm".to_string(),
+            show_original: false,
+        }]
     );
 
     storage
@@ -194,7 +205,10 @@ fn storage_aggregate_api_supported_models_roundtrip() {
         .find_aggregate_api_by_id("agg-models-1")
         .expect("find aggregate api after model update")
         .expect("aggregate api exists after model update");
-    assert_eq!(updated_models.supported_models, vec!["gpt-video"]);
+    assert_eq!(
+        updated_models.supported_models,
+        vec!["gpt-video", "GPT-VIDEO"]
+    );
 
     storage
         .update_aggregate_api_active_time("agg-models-1", Some("23:00"), Some("07:30"))
@@ -2243,7 +2257,10 @@ fn storage_api_key_allowed_models_roundtrip() {
         .find_api_key_by_id("key-allowed-models")
         .expect("find key")
         .expect("key exists");
-    assert_eq!(key.allowed_models, vec!["gpt-5.4".to_string()]);
+    assert_eq!(
+        key.allowed_models,
+        vec!["gpt-5.4".to_string(), "GPT-5.4".to_string()]
+    );
 
     storage
         .update_api_key_allowed_models("key-allowed-models", &[])

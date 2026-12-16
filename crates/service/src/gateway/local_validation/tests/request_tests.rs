@@ -415,8 +415,10 @@ fn restricted_key_only_allows_listed_models() {
     assert!(ensure_api_key_allows_model(&api_key, Some("gpt-4o")).is_ok());
 
     api_key.allowed_models = vec!["gpt-5".to_string()];
-    assert!(ensure_api_key_allows_model(&api_key, Some("GPT-5")).is_ok());
+    assert!(ensure_api_key_allows_model(&api_key, Some("gpt-5")).is_ok());
     assert!(ensure_api_key_allows_model(&api_key, None).is_ok());
+    // 模型匹配严格区分大小写
+    assert!(ensure_api_key_allows_model(&api_key, Some("GPT-5")).is_err());
     let err = ensure_api_key_allows_model(&api_key, Some("gpt-4o")).expect_err("model rejected");
     assert_eq!(err.status_code, 403);
     assert!(err.message.contains("model not allowed for this platform key"));

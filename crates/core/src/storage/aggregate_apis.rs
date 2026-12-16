@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use super::{
     now_ts, AggregateApi, AggregateApiDailyUsage, AggregateApiUsageCredential,
-    AggregateApiUsageSyncStatus, Storage, Sub2ApiAccount, Sub2ApiAccountSummary,
+    AggregateApiUsageSyncStatus, AggregateModelMapping, Storage, Sub2ApiAccount,
+    Sub2ApiAccountSummary,
 };
 
 const AGGREGATE_API_SELECT_SQL: &str = "SELECT
@@ -296,7 +297,7 @@ impl Storage {
     pub fn update_aggregate_api_model_mapping(
         &self,
         api_id: &str,
-        model_mapping: &BTreeMap<String, String>,
+        model_mapping: &[AggregateModelMapping],
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE aggregate_apis SET model_mapping_json = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1147,7 +1148,7 @@ pub fn normalize_supported_models(models: &[String]) -> Vec<String> {
         if !model.is_empty()
             && !normalized
                 .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(model))
+                .any(|existing: &String| existing == model)
         {
             normalized.push(model.to_string());
         }
@@ -1165,16 +1166,33 @@ fn serialize_supported_models(models: &[String]) -> String {
     to_string(&normalize_supported_models(models)).expect("serialize supported models")
 }
 
-fn parse_model_mapping(value: Option<String>) -> BTreeMap<String, String> {
-    value
+fn parse_model_mapping(value: Option<String>) -> Vec<AggregateModelMapping> {
+    let Some(raw) = value
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .and_then(|value| from_str::<BTreeMap<String, String>>(value).ok())
+    else {
+        return Vec::new();
+    };
+    if let Ok(entries) = from_str::<Vec<AggregateModelMapping>>(raw) {
+        return entries;
+    }
+    // 兼容旧版 {"上游ID": "对外名"} 对象格式。
+    from_str::<BTreeMap<String, String>>(raw)
+        .map(|legacy| {
+            legacy
+                .into_iter()
+                .map(|(upstream, exposed)| AggregateModelMapping {
+                    upstream,
+                    exposed,
+                    show_original: false,
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
-fn serialize_model_mapping(mapping: &BTreeMap<String, String>) -> String {
+fn serialize_model_mapping(mapping: &[AggregateModelMapping]) -> String {
     to_string(mapping).expect("serialize model mapping")
 }
 

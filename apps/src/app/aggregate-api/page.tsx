@@ -64,6 +64,7 @@ import {
   AggregateApi,
   AggregateApiSecretResult,
   AggregateApiTestResult,
+  AggregateModelMapping,
 } from "@/types";
 import { Sub2ApiAccountsPanel } from "./sub2api-accounts-panel";
 
@@ -129,27 +130,39 @@ function formatCacheHitRateLabel(rate: number | null): string {
   return `${(rate * 100).toFixed(1)}%`;
 }
 
-/** 支持模型列只展示映射后的对外模型名；未映射的保持原 ID。 */
+/** 支持模型列展示映射后的对外模型名；未映射的保持原 ID，开启开关的映射同时保留原始上游 ID。 */
 function getDisplayedModels(api: AggregateApi): string[] {
-  const mappingByUpstream = new Map(
-    Object.entries(api.modelMapping || {}).map(([upstream, exposed]) => [
-      upstream.trim().toLowerCase(),
-      exposed.trim(),
-    ]),
-  );
+  const mappingByUpstream = new Map<string, AggregateModelMapping[]>();
+  for (const entry of api.modelMapping || []) {
+    const upstream = entry.upstream.trim();
+    const entries = mappingByUpstream.get(upstream);
+    if (entries) {
+      entries.push(entry);
+    } else {
+      mappingByUpstream.set(upstream, [entry]);
+    }
+  }
   const seen = new Set<string>();
   const models: string[] = [];
   const push = (value: string) => {
     const slug = value.trim();
-    if (!slug || seen.has(slug.toLowerCase())) return;
-    seen.add(slug.toLowerCase());
+    if (!slug || seen.has(slug)) return;
+    seen.add(slug);
     models.push(slug);
   };
   for (const model of api.supportedModels) {
-    push(mappingByUpstream.get(model.trim().toLowerCase()) || model);
+    const slug = model.trim();
+    const entries = mappingByUpstream.get(slug);
+    if (entries && entries.length > 0) {
+      for (const entry of entries) push(entry.exposed);
+      if (entries.some((entry) => entry.showOriginal)) push(slug);
+    } else {
+      push(slug);
+    }
   }
-  for (const exposed of mappingByUpstream.values()) {
-    push(exposed);
+  for (const entry of api.modelMapping || []) {
+    push(entry.exposed);
+    if (entry.showOriginal) push(entry.upstream);
   }
   return models;
 }
@@ -810,7 +823,7 @@ export default function AggregateApiPage() {
                               {displayedModels.length > 0 ? (
                                 displayedModels.map((model) => (
                                   <Badge
-                                    key={model.toLowerCase()}
+                                    key={model}
                                     variant="outline"
                                     className="max-w-full truncate font-mono text-[10px] font-normal"
                                     title={model}

@@ -846,13 +846,12 @@ fn aggregate_api_supports_model(api: &AggregateApi, requested_model: Option<&str
     let Some(requested_model) = requested_model.map(str::trim).filter(|model| !model.is_empty()) else {
         return false;
     };
-    api.supported_models
-        .iter()
-        .any(|model| model.eq_ignore_ascii_case(requested_model))
-        || api
-            .model_mapping
-            .values()
-            .any(|model| model.eq_ignore_ascii_case(requested_model))
+    // 模型匹配全链路严格区分大小写，避免大小写不同的请求被放行给供应商后报错。
+    api.supported_models.iter().any(|model| model == requested_model)
+        || api.model_mapping.iter().any(|entry| {
+            entry.exposed == requested_model
+                || (entry.show_original && entry.upstream == requested_model)
+        })
 }
 
 fn aggregate_api_mapped_upstream_model<'a>(
@@ -861,8 +860,8 @@ fn aggregate_api_mapped_upstream_model<'a>(
 ) -> Option<&'a str> {
     api.model_mapping
         .iter()
-        .find(|(_, exposed_model)| exposed_model.eq_ignore_ascii_case(requested_model))
-        .map(|(upstream_model, _)| upstream_model.as_str())
+        .find(|entry| entry.exposed == requested_model)
+        .map(|entry| entry.upstream.as_str())
 }
 
 /// 按供应商映射改写请求体 model：客户端用对外模型名，上游收到映射后的模型ID。
@@ -880,7 +879,7 @@ fn apply_aggregate_api_model_mapping(
         return None;
     }
     let upstream_model = aggregate_api_mapped_upstream_model(api, requested_model.as_str())?;
-    if upstream_model.eq_ignore_ascii_case(requested_model.as_str()) {
+    if upstream_model == requested_model.as_str() {
         return None;
     }
     let upstream_model = upstream_model.to_string();
@@ -1689,7 +1688,7 @@ mod bridge_tests {
 
 #[cfg(test)]
 mod tests {
-    use codexmanager_core::storage::{AggregateApi, Storage};
+    use codexmanager_core::storage::{AggregateApi, AggregateModelMapping, Storage};
 
     use super::{
         aggregate_api_mapped_upstream_model, aggregate_api_supports_model,
@@ -1728,37 +1727,63 @@ mod tests {
     }
 
     #[test]
-    fn model_mapping_exposes_alias_for_matching() {
+    fn model_mapping_exposes_alias_for_matching_case_sensitively() {
         let mut api = aggregate_api_with_action(None);
-        api.model_mapping = std::collections::BTreeMap::from([(
-            "deepseek41flash1017".to_string(),
-            "deepseek-flash".to_string(),
-        )]);
+        api.model_mapping = vec![AggregateModelMapping {
+            upstream: "deepseek41flash1017".to_string(),
+            exposed: "deepseek-flash".to_string(),
+            show_original: false,
+        }];
         assert!(aggregate_api_supports_model(&api, Some("deepseek-flash")));
-        assert!(aggregate_api_supports_model(&api, Some("DEEPSEEK-FLASH")));
+        assert!(!aggregate_api_supports_model(&api, Some("DEEPSEEK-FLASH")));
         assert!(!aggregate_api_supports_model(&api, Some("deepseek41flash1017")));
         assert_eq!(
             aggregate_api_mapped_upstream_model(&api, "deepseek-flash"),
             Some("deepseek41flash1017")
         );
+        assert_eq!(
+            aggregate_api_mapped_upstream_model(&api, "DeepSeek-Flash"),
+            None
+        );
         assert_eq!(aggregate_api_mapped_upstream_model(&api, "other"), None);
+
+        // 开启「显示原始模型ID」后，上游ID也可直接匹配
+        api.model_mapping[0].show_original = true;
+        assert!(aggregate_api_supports_model(&api, Some("deepseek41flash1017")));
+        assert!(!aggregate_api_supports_model(&api, Some("DEEPSEEK41FLASH1017")));
+
+        // 同一上游模型映射多个对外名（1 对多），两个别名都应命中并改写
+        api.model_mapping.push(AggregateModelMapping {
+            upstream: "deepseek41flash1017".to_string(),
+            exposed: "deepseek-chat".to_string(),
+            show_original: false,
+        });
+        assert!(aggregate_api_supports_model(&api, Some("deepseek-chat")));
+        assert_eq!(
+            aggregate_api_mapped_upstream_model(&api, "deepseek-chat"),
+            Some("deepseek41flash1017")
+        );
     }
 
     #[test]
     fn model_mapping_rewrites_request_body_model() {
         let mut api = aggregate_api_with_action(None);
-        api.model_mapping = std::collections::BTreeMap::from([(
-            "deepseek41flash1017".to_string(),
-            "deepseek-flash".to_string(),
-        )]);
+        api.model_mapping = vec![AggregateModelMapping {
+            upstream: "DeepSeek-V4.1-Flash-1017".to_string(),
+            exposed: "deepseek-flash".to_string(),
+            show_original: false,
+        }];
         let body = bytes::Bytes::from_static(br#"{"model":"deepseek-flash","input":"hi"}"#);
         let (upstream_model, rewritten) =
             apply_aggregate_api_model_mapping(&body, &api).expect("mapping applied");
-        assert_eq!(upstream_model, "deepseek41flash1017");
+        assert_eq!(upstream_model, "DeepSeek-V4.1-Flash-1017");
         let payload: serde_json::Value = serde_json::from_slice(rewritten.as_ref()).expect("json");
-        assert_eq!(payload["model"], "deepseek41flash1017");
+        assert_eq!(payload["model"], "DeepSeek-V4.1-Flash-1017");
         assert_eq!(payload["input"], "hi");
 
+        // 请求大小写与对外名不一致时不改写、不命中
+        let wrong_case = bytes::Bytes::from_static(br#"{"model":"DEEPSEEK-FLASH","input":"hi"}"#);
+        assert!(apply_aggregate_api_model_mapping(&wrong_case, &api).is_none());
         let unmatched = bytes::Bytes::from_static(br#"{"model":"gpt-5","input":"hi"}"#);
         assert!(apply_aggregate_api_model_mapping(&unmatched, &api).is_none());
         let no_model = bytes::Bytes::from_static(br#"{"input":"hi"}"#);
@@ -2049,7 +2074,7 @@ mod tests {
         let candidates = resolve_aggregate_api_rotation_candidates(
             &storage,
             "openai_compat",
-            Some("GPT-IMAGE2"),
+            Some("gpt-image2"),
             Some("text-preferred"),
             "gk-test",
         )
@@ -2062,6 +2087,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["image-supplier"]
         );
+
+        // 模型匹配严格区分大小写：大小写不一致不应命中供应商
+        assert!(resolve_aggregate_api_rotation_candidates(
+            &storage,
+            "openai_compat",
+            Some("GPT-IMAGE2"),
+            Some("text-preferred"),
+            "gk-test",
+        )
+        .is_err());
     }
 
     fn insert_platform_key_with_exclusions(storage: &Storage, excluded_ids: &[String]) {

@@ -29,7 +29,7 @@ import { accountClient } from "@/lib/api/account-client";
 import { copyTextToClipboard } from "@/lib/utils/clipboard";
 import { useAppStore } from "@/lib/store/useAppStore";
 import { useRuntimeCapabilities } from "@/hooks/useRuntimeCapabilities";
-import { AggregateApi, ApiKey, Sub2ApiAccount } from "@/types";
+import { AggregateApi, AggregateModelMapping, ApiKey, Sub2ApiAccount } from "@/types";
 
 const AGGREGATE_API_PROVIDER_LABELS: Record<string, string> = {
   codex: "Codex",
@@ -81,7 +81,7 @@ export function AggregateApiModal({
   const [supportedModels, setSupportedModels] = useState<string[]>([]);
   const [catalogModels, setCatalogModels] = useState<string[]>([]);
   const [modelMappingRows, setModelMappingRows] = useState<
-    { key: string; upstream: string; exposed: string }[]
+    { key: string; upstream: string; exposed: string; showOriginal: boolean }[]
   >([]);
   const [supplierName, setSupplierName] = useState("");
   const [sortDraft, setSortDraft] = useState("0");
@@ -141,13 +141,12 @@ export function AggregateApiModal({
     setSupportedModels(nextSupportedModels);
     setCatalogModels(nextSupportedModels);
     setModelMappingRows(
-      Object.entries(aggregateApi?.modelMapping || {}).map(
-        ([upstream, exposed], index) => ({
-          key: `mapping-${index}-${upstream}`,
-          upstream,
-          exposed,
-        })
-      )
+      (aggregateApi?.modelMapping || []).map((entry, index) => ({
+        key: `mapping-${index}-${entry.upstream}`,
+        upstream: entry.upstream,
+        exposed: entry.exposed,
+        showOriginal: Boolean(entry.showOriginal),
+      }))
     );
     setSupplierName(aggregateApi?.supplierName || "");
     setSortDraft(String(aggregateApi?.sort ?? defaultSort));
@@ -241,10 +240,7 @@ export function AggregateApiModal({
     const next: string[] = [];
     for (const model of models) {
       const normalized = model.trim();
-      if (
-        normalized &&
-        !next.some((existing) => existing.toLowerCase() === normalized.toLowerCase())
-      ) {
+      if (normalized && !next.includes(normalized)) {
         next.push(normalized);
       }
     }
@@ -255,7 +251,7 @@ export function AggregateApiModal({
     setSupportedModels((current) =>
       checked
         ? mergeModels([...current, model])
-        : current.filter((item) => item.toLowerCase() !== model.toLowerCase())
+        : current.filter((item) => item !== model)
     );
   };
 
@@ -266,6 +262,7 @@ export function AggregateApiModal({
         key: `mapping-${Date.now()}-${current.length}`,
         upstream: "",
         exposed: "",
+        showOriginal: false,
       },
     ]);
   };
@@ -280,12 +277,19 @@ export function AggregateApiModal({
     );
   };
 
+  const toggleModelMappingShowOriginal = (key: string, checked: boolean) => {
+    setModelMappingRows((current) =>
+      current.map((row) =>
+        row.key === key ? { ...row, showOriginal: checked } : row
+      )
+    );
+  };
+
   const removeModelMappingRow = (key: string) => {
     setModelMappingRows((current) => current.filter((row) => row.key !== key));
   };
 
   const validateModelMapping = (): string | null => {
-    const upstreams = new Set<string>();
     const exposeds = new Set<string>();
     for (const row of modelMappingRows) {
       const upstream = row.upstream.trim();
@@ -294,30 +298,30 @@ export function AggregateApiModal({
       if (!upstream || !exposed) {
         return "模型映射需要同时填写上游模型 ID 与对外模型名";
       }
-      if (upstream.toLowerCase() === exposed.toLowerCase()) {
+      // 映射匹配严格区分大小写，仅完全相同的映射视为无效
+      if (upstream === exposed) {
         return `模型映射 ${upstream} 的上游 ID 与对外名相同，无需映射`;
       }
-      const upstreamKey = upstream.toLowerCase();
-      if (upstreams.has(upstreamKey)) {
-        return `上游模型 ${upstream} 重复映射`;
-      }
-      const exposedKey = exposed.toLowerCase();
-      if (exposeds.has(exposedKey)) {
+      // 同一上游模型可映射多个对外名，但对外名不能重复
+      if (exposeds.has(exposed)) {
         return `对外模型名 ${exposed} 被重复使用`;
       }
-      upstreams.add(upstreamKey);
-      exposeds.add(exposedKey);
+      exposeds.add(exposed);
     }
     return null;
   };
 
-  const buildModelMapping = (): Record<string, string> => {
-    const mapping: Record<string, string> = {};
+  const buildModelMapping = (): AggregateModelMapping[] => {
+    const mapping: AggregateModelMapping[] = [];
     for (const row of modelMappingRows) {
       const upstream = row.upstream.trim();
       const exposed = row.exposed.trim();
       if (!upstream || !exposed) continue;
-      mapping[upstream] = exposed;
+      mapping.push({
+        upstream,
+        exposed,
+        showOriginal: row.showOriginal,
+      });
     }
     return mapping;
   };
@@ -738,12 +742,10 @@ export function AggregateApiModal({
                 {catalogModels.length > 0 ? (
                   <div className="grid max-h-44 gap-1 overflow-y-auto rounded-md border border-border/60 p-2 sm:grid-cols-2">
                     {catalogModels.map((model) => {
-                      const checked = supportedModels.some(
-                        (selected) => selected.toLowerCase() === model.toLowerCase()
-                      );
+                      const checked = supportedModels.includes(model);
                       return (
                         <label
-                          key={model.toLowerCase()}
+                          key={model}
                           className="flex min-w-0 items-center gap-2 rounded px-1.5 py-1 text-sm hover:bg-muted/50"
                         >
                           <Checkbox
@@ -773,7 +775,7 @@ export function AggregateApiModal({
                     <Label>模型 ID 映射</Label>
                     <p className="text-[11px] leading-4 text-muted-foreground">
                       客户端用「对外模型名」请求，转发时自动替换为供应商的上游模型 ID（如
-                      deepseek41flash1017 → deepseek-flash）。
+                      DeepSeek-V4.1-Flash-1017 → deepseek-flash）；同一上游模型可映射多个对外名，匹配严格区分大小写。
                     </p>
                   </div>
                   <Button
@@ -819,6 +821,24 @@ export function AggregateApiModal({
                             )
                           }
                         />
+                        <label
+                          className="flex shrink-0 cursor-pointer items-center gap-1.5"
+                          title="在模型列表中同时显示原始上游模型 ID"
+                        >
+                          <span className="whitespace-nowrap text-[11px] text-muted-foreground">
+                            显示原ID
+                          </span>
+                          <Switch
+                            checked={row.showOriginal}
+                            disabled={!isServiceReady}
+                            onCheckedChange={(checked) =>
+                              toggleModelMappingShowOriginal(
+                                row.key,
+                                Boolean(checked)
+                              )
+                            }
+                          />
+                        </label>
                         <Button
                           type="button"
                           variant="ghost"
