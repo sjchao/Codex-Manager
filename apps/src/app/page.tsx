@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   BarChart3,
   BrainCircuit,
   Gauge,
   Images,
   KeyRound,
+  List,
   RefreshCw,
   Sparkles,
   Users,
@@ -14,6 +15,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import TokenUsageRankingModal from "@/components/modals/token-usage-ranking-modal";
 import {
   MemberQuotaBarChart,
   formatQuota,
@@ -365,6 +367,7 @@ export default function DashboardPage() {
     isServiceReady,
   } = useDashboardStats();
   usePageTransitionReady("/", !isServiceReady || !isLoading);
+  const [tokenRankingOpen, setTokenRankingOpen] = useState(false);
 
   const qoderQuotaSyncedAt = useMemo(() => {
     let latest: number | null = null;
@@ -745,7 +748,19 @@ export default function DashboardPage() {
             <CardTitle className="text-base font-semibold">
               今日 Token Top 10
             </CardTitle>
-            <Zap className="h-4 w-4 text-amber-500" />
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setTokenRankingOpen(true)}
+                className="gap-1 text-muted-foreground"
+              >
+                <List className="h-3.5 w-3.5" />
+                查看全部
+              </Button>
+              <Zap className="h-4 w-4 text-amber-500" />
+            </div>
           </CardHeader>
           <CardContent>
             {isLoading ? (
@@ -824,6 +839,13 @@ export default function DashboardPage() {
           </CardContent>
         </Card>
       </div>
+
+      <TokenUsageRankingModal
+        open={tokenRankingOpen}
+        onOpenChange={setTokenRankingOpen}
+        stats={apiKeyUsageStats}
+        keyNames={apiKeyNames}
+      />
     </div>
   );
 }
