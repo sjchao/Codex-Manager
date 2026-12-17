@@ -1,4 +1,4 @@
-use chrono::{Days, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{Days, Local, Months, NaiveDate, SecondsFormat, TimeZone, Utc};
 use codexmanager_core::rpc::types::{
     QoderMemberQuotaStat, QoderModelUsageStat, QoderOverviewResult, QoderSettingsResult,
     QoderSettingsView, QoderSharedPackageStat, QoderSyncStatus, QoderSyncTriggerResult,
@@ -138,6 +138,30 @@ fn today_local_day() -> String {
 
 fn parse_day(value: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+}
+
+fn parse_rfc3339_millis(value: Option<&str>) -> Option<i64> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|parsed| parsed.timestamp_millis())
+}
+
+/// 由下次重置时间反推当前计费周期起点。
+/// 官方按自然月重置，因此从下次重置时间逐月回退，直到边界落到当前时刻之前。
+fn cycle_start_from_next_reset(next_reset_ms: i64, now_ms: i64) -> Option<i64> {
+    let mut cursor = chrono::DateTime::<Utc>::from_timestamp_millis(next_reset_ms)?;
+    for _ in 0..24 {
+        let previous = cursor.checked_sub_months(Months::new(1))?;
+        cursor = previous;
+        if cursor.timestamp_millis() <= now_ms {
+            break;
+        }
+    }
+    Some(cursor.timestamp_millis())
 }
 
 fn shift_day(day: &str, offset_days: i64) -> String {
@@ -370,6 +394,19 @@ fn parse_usage_event(item: &Value, synced_at: i64) -> Option<(QoderUsageEvent, i
     let credits = number(field(item, &["credits", "credit", "cost"])).unwrap_or(0.0);
     let cost = number(field(item, &["cost"]));
     let day = local_day_from_ms(occurred_at);
+    let resource_sources = item
+        .get("resourceSources")
+        .and_then(Value::as_array)
+        .map(|sources| {
+            sources
+                .iter()
+                .filter_map(|source| source.as_str())
+                .map(str::trim)
+                .filter(|source| !source.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|joined| !joined.is_empty());
     Some((
         QoderUsageEvent {
             event_id,
@@ -384,6 +421,7 @@ fn parse_usage_event(item: &Value, synced_at: i64) -> Option<(QoderUsageEvent, i
             occurred_at,
             day,
             synced_at,
+            resource_sources,
         },
         occurred_at,
     ))
@@ -571,7 +609,11 @@ fn fetch_usage_events(
             request = request.query(&[("nextToken", token)]);
         }
         let payload = request_json(client, request)?;
-        if let Some(items) = payload.get("usages").and_then(Value::as_array) {
+        let items = payload
+            .get("usages")
+            .and_then(Value::as_array)
+            .or_else(|| payload.get("events").and_then(Value::as_array));
+        if let Some(items) = items {
             for item in items {
                 if let Some((event, occurred_at)) = parse_usage_event(item, synced_at) {
                     max_event_at =
@@ -631,12 +673,16 @@ fn run_qoder_sync(settings: &QoderSettings) -> Result<(), String> {
     storage
         .upsert_qoder_members(&members)
         .map_err(|err| format!("保存 Qoder 成员失败: {err}"))?;
-
-    // 额度快照属于辅助信息，拉取失败不阻断用量事件同步。
+    // 已被移出组织的成员不会出现在本轮列表里，需要清理掉，否则会一直显示在额度图表中。
     let member_ids = members
         .iter()
         .map(|member| member.member_id.clone())
         .collect::<Vec<_>>();
+    if let Err(error) = storage.prune_qoder_members(&member_ids) {
+        log::warn!("event=qoder_member_prune_failed err={}", error);
+    }
+
+    // 额度快照属于辅助信息，拉取失败不阻断用量事件同步。
     match fetch_member_quotas(&client, settings, &member_ids, synced_at) {
         Ok(quotas) => {
             storage
@@ -996,25 +1042,52 @@ pub(crate) fn qoder_overview(
     });
     let members = storage
         .list_qoder_members()
-        .map_err(|err| format!("读取 Qoder 成员失败: {err}"))?
+        .map_err(|err| format!("读取 Qoder 成员失败: {err}"))?;
+    // 额度接口的 usedValue 会被截断到 limitValue，额度调小后消耗看起来就变少了；
+    // 这里改用事件聚合还原周期内真实消耗。
+    let now_ms = Utc::now().timestamp_millis();
+    let cycle_windows = members
+        .iter()
+        .map(|member| {
+            let start_ms = parse_rfc3339_millis(member.next_reset_at.as_deref())
+                .and_then(|next_reset_ms| cycle_start_from_next_reset(next_reset_ms, now_ms))
+                .unwrap_or_else(|| now_ms.saturating_sub(30 * DAY_MS));
+            (member.member_id.clone(), start_ms)
+        })
+        .collect::<Vec<_>>();
+    let cycle_usage = storage
+        .qoder_member_cycle_usage(&cycle_windows, now_ms)
+        .map_err(|err| format!("统计 Qoder 周期用量失败: {err}"))?
         .into_iter()
-        .map(|member| QoderMemberQuotaStat {
-            member_id: member.member_id,
-            name: member.name.or_else(|| member.email.clone()),
-            email: member.email,
-            status: member.status,
-            plan_used: member.plan_used,
-            plan_limit: member.plan_limit,
-            resource_used: member.resource_package_used,
-            resource_limit: member.resource_package_limit,
-            total_used: member.total_used,
-            total_limit: member.total_limit,
-            shared_used: member.shared_used,
-            shared_limit: member.shared_limit,
-            quota_unit: member.quota_unit,
-            quota_status: member.quota_status,
-            next_reset_at: member.next_reset_at,
-            quota_synced_at: member.quota_synced_at,
+        .map(|row| (row.member_id.clone(), row))
+        .collect::<HashMap<_, _>>();
+    let members = members
+        .into_iter()
+        .map(|member| {
+            let cycle = cycle_usage.get(&member.member_id);
+            QoderMemberQuotaStat {
+                member_id: member.member_id,
+                name: member.name.or_else(|| member.email.clone()),
+                email: member.email,
+                role: member.role,
+                status: member.status,
+                deleted_at: member.deleted_at,
+                plan_used: member.plan_used,
+                plan_limit: member.plan_limit,
+                resource_used: member.resource_package_used,
+                resource_limit: member.resource_package_limit,
+                total_used: member.total_used,
+                total_limit: member.total_limit,
+                shared_used: member.shared_used,
+                shared_limit: member.shared_limit,
+                cycle_credits: cycle.map(|row| row.credits),
+                cycle_shared_credits: cycle.map(|row| row.shared_credits),
+                cycle_events: cycle.map(|row| row.events),
+                quota_unit: member.quota_unit,
+                quota_status: member.quota_status,
+                next_reset_at: member.next_reset_at,
+                quota_synced_at: member.quota_synced_at,
+            }
         })
         .collect();
 
@@ -1137,9 +1210,9 @@ pub(crate) fn qoder_today_top(limit: Option<i64>) -> Result<QoderTodayTopResult,
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bucket_series, local_day_from_ms, normalize_qoder_base_url, overlap_refresh_due,
-        parse_usage_event, rfc3339_millis, shift_day, sync_start_ms, QODER_INCREMENTAL_OVERLAP_MS,
-        QODER_REFRESH_OVERLAP_PERIOD,
+        build_bucket_series, cycle_start_from_next_reset, local_day_from_ms,
+        normalize_qoder_base_url, overlap_refresh_due, parse_usage_event, rfc3339_millis,
+        shift_day, sync_start_ms, QODER_INCREMENTAL_OVERLAP_MS, QODER_REFRESH_OVERLAP_PERIOD,
     };
     use codexmanager_core::storage::QoderBucketUsageRow;
     use std::time::{Duration, Instant};
@@ -1275,5 +1348,43 @@ mod tests {
         assert_eq!(shift_day("2026-03-01", -1), "2026-02-28");
         assert_eq!(shift_day("2026-01-31", 1), "2026-02-01");
         assert!(rfc3339_millis(1_700_000_000_000).starts_with("2023-11-14T"));
+    }
+
+    #[test]
+    fn cycle_start_walks_back_months_until_before_now() {
+        let parse = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .expect("valid")
+                .timestamp_millis()
+        };
+        let now = parse("2026-12-17T12:00:00Z");
+        assert_eq!(
+            cycle_start_from_next_reset(parse("2027-01-09T16:00:00Z"), now),
+            Some(parse("2026-12-09T16:00:00Z"))
+        );
+
+        // 重置时间已过期时继续回退，直到周期起点落在当前时刻之前
+        assert_eq!(
+            cycle_start_from_next_reset(parse("2026-11-09T16:00:00Z"), now),
+            Some(parse("2026-10-09T16:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn usage_event_parsing_keeps_resource_sources() {
+        let synced_at = 1_700_000_000;
+        let item = serde_json::json!({
+            "eventId": "evt_1",
+            "timestamp": 1_700_000_000_000i64,
+            "memberId": "mem_1",
+            "credits": 8.5,
+            "resourceSources": ["organization_shared"],
+        });
+        let (event, _) = parse_usage_event(&item, synced_at).expect("parsed");
+        assert_eq!(event.resource_sources.as_deref(), Some("organization_shared"));
+
+        let missing = serde_json::json!({ "eventId": "evt_2", "timestamp": 1_700_000_000_000i64 });
+        let (event, _) = parse_usage_event(&missing, synced_at).expect("parsed");
+        assert_eq!(event.resource_sources, None);
     }
 }

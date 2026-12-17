@@ -1011,7 +1011,9 @@ pub struct QoderMemberQuotaStat {
     pub member_id: String,
     pub name: Option<String>,
     pub email: Option<String>,
+    pub role: Option<String>,
     pub status: Option<String>,
+    pub deleted_at: Option<String>,
     pub plan_used: Option<f64>,
     pub plan_limit: Option<f64>,
     pub resource_used: Option<f64>,
@@ -1020,6 +1022,11 @@ pub struct QoderMemberQuotaStat {
     pub total_limit: Option<f64>,
     pub shared_used: Option<f64>,
     pub shared_limit: Option<f64>,
+    /// 本周期内按用量事件统计的真实消耗，不受额度上限截断。
+    pub cycle_credits: Option<f64>,
+    /// 本周期内由共享资源包扣费的积分。
+    pub cycle_shared_credits: Option<f64>,
+    pub cycle_events: Option<i64>,
     pub quota_unit: Option<String>,
     pub quota_status: Option<String>,
     pub next_reset_at: Option<String>,

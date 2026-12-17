@@ -60,6 +60,8 @@ pub struct QoderUsageEvent {
     pub occurred_at: i64,
     pub day: String,
     pub synced_at: i64,
+    /// 事件实际扣费的资源来源，如 `seat_subscription`、`organization_shared`。
+    pub resource_sources: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,6 +85,16 @@ pub struct QoderMemberUsageRow {
     pub user_id: Option<String>,
     pub user_email: Option<String>,
     pub credits: f64,
+    pub events: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct QoderMemberCycleUsageRow {
+    pub member_id: String,
+    /// 周期内全部事件积分之和（不受额度上限截断）。
+    pub credits: f64,
+    /// 其中由共享资源包扣费的部分。
+    pub shared_credits: f64,
     pub events: i64,
 }
 
@@ -115,6 +127,7 @@ fn row_to_usage_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<QoderUsageEve
         occurred_at: row.get(9)?,
         day: row.get(10)?,
         synced_at: row.get(11)?,
+        resource_sources: row.get(12)?,
     })
 }
 
@@ -123,6 +136,11 @@ impl Storage {
         self.ensure_column("qoder_sync_state", "shared_package_limit", "REAL")?;
         self.ensure_column("qoder_sync_state", "shared_package_remaining", "REAL")?;
         self.ensure_column("qoder_sync_state", "shared_package_synced_at", "INTEGER")?;
+        Ok(())
+    }
+
+    pub(super) fn ensure_qoder_usage_resource_sources_column(&self) -> rusqlite::Result<()> {
+        self.ensure_column("qoder_usage_events", "resource_sources", "TEXT")?;
         Ok(())
     }
 
@@ -235,8 +253,8 @@ impl Storage {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO qoder_usage_events
-                   (event_id, member_id, user_id, user_email, source, operation, model_tier, credits, cost, occurred_at, day, synced_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                   (event_id, member_id, user_id, user_email, source, operation, model_tier, credits, cost, occurred_at, day, synced_at, resource_sources)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(event_id) DO UPDATE SET
                    member_id = COALESCE(excluded.member_id, qoder_usage_events.member_id),
                    user_id = COALESCE(excluded.user_id, qoder_usage_events.user_id),
@@ -248,7 +266,8 @@ impl Storage {
                    cost = COALESCE(excluded.cost, qoder_usage_events.cost),
                    occurred_at = excluded.occurred_at,
                    day = excluded.day,
-                   synced_at = excluded.synced_at",
+                   synced_at = excluded.synced_at,
+                   resource_sources = COALESCE(excluded.resource_sources, qoder_usage_events.resource_sources)",
             )?;
             for event in events {
                 written += stmt.execute(params![
@@ -264,6 +283,7 @@ impl Storage {
                     event.occurred_at,
                     event.day,
                     event.synced_at,
+                    event.resource_sources,
                 ])?;
             }
         }
@@ -532,6 +552,68 @@ impl Storage {
         Ok(items)
     }
 
+    /// 删除本轮同步结果中已不存在的成员（例如已被移出组织的成员）。
+    pub fn prune_qoder_members(&self, keep_member_ids: &[String]) -> rusqlite::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM qoder_members WHERE member_id NOT IN (SELECT value FROM json_each(?1))",
+            params![serde_json::to_string(keep_member_ids).unwrap_or_else(|_| "[]".to_string())],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// 按成员聚合各自计费周期内的真实事件积分，不受额度上限截断影响。
+    /// `windows` 为 `(member_id, cycle_start_ms)`，周期终点统一取 `end_ms`。
+    pub fn qoder_member_cycle_usage(
+        &self,
+        windows: &[(String, i64)],
+        end_ms: i64,
+    ) -> rusqlite::Result<Vec<QoderMemberCycleUsageRow>> {
+        if windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(windows.len() * 2 + 1);
+        let mut values = String::new();
+        for (index, (member_id, start_ms)) in windows.iter().enumerate() {
+            if index > 0 {
+                values.push(',');
+            }
+            let first = index * 2 + 1;
+            values.push_str(&format!("(?{first}, ?{})", first + 1));
+            params.push(Box::new(member_id.clone()));
+            params.push(Box::new(*start_ms));
+        }
+        let end_index = windows.len() * 2 + 1;
+        params.push(Box::new(end_ms));
+        let sql = format!(
+            "WITH cycle(member_id, start_ms) AS (VALUES {values})
+             SELECT e.member_id,
+                    COALESCE(SUM(e.credits), 0) AS credits_sum,
+                    COALESCE(SUM(CASE WHEN e.resource_sources LIKE '%organization_shared%'
+                                      THEN e.credits ELSE 0 END), 0) AS shared_sum,
+                    COUNT(*) AS events
+             FROM qoder_usage_events e
+             JOIN cycle c ON c.member_id = e.member_id
+             WHERE e.occurred_at >= c.start_ms AND e.occurred_at < ?{end_index}
+             GROUP BY e.member_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok(QoderMemberCycleUsageRow {
+                member_id: row.get(0)?,
+                credits: row.get(1)?,
+                shared_credits: row.get(2)?,
+                events: row.get(3)?,
+            })
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
     /// 按事件时间倒序分页返回用量明细，可按成员过滤。
     pub fn qoder_usage_events_page(
         &self,
@@ -541,7 +623,7 @@ impl Storage {
         limit: i64,
         offset: i64,
     ) -> rusqlite::Result<(Vec<QoderUsageEvent>, i64)> {
-        const SELECT_COLUMNS: &str = "SELECT event_id, member_id, user_id, user_email, source, operation, model_tier, credits, cost, occurred_at, day, synced_at
+        const SELECT_COLUMNS: &str = "SELECT event_id, member_id, user_id, user_email, source, operation, model_tier, credits, cost, occurred_at, day, synced_at, resource_sources
              FROM qoder_usage_events
              WHERE day >= ?1 AND day <= ?2";
         let (total, rows) = match member_id {

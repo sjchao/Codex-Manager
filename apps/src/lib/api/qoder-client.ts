@@ -96,7 +96,9 @@ function normalizeMemberQuota(item: unknown): QoderMemberQuota {
     memberId: asString(source.memberId ?? source.member_id),
     name: asString(source.name) || null,
     email: asString(source.email) || null,
+    role: asString(source.role) || null,
     status: asString(source.status) || null,
+    deletedAt: asString(source.deletedAt ?? source.deleted_at) || null,
     planUsed: toNullableNumber(source.planUsed ?? source.plan_used),
     planLimit: toNullableNumber(source.planLimit ?? source.plan_limit),
     resourceUsed: toNullableNumber(source.resourceUsed ?? source.resource_used),
@@ -105,6 +107,11 @@ function normalizeMemberQuota(item: unknown): QoderMemberQuota {
     totalLimit: toNullableNumber(source.totalLimit ?? source.total_limit),
     sharedUsed: toNullableNumber(source.sharedUsed ?? source.shared_used),
     sharedLimit: toNullableNumber(source.sharedLimit ?? source.shared_limit),
+    cycleCredits: toNullableNumber(source.cycleCredits ?? source.cycle_credits),
+    cycleSharedCredits: toNullableNumber(
+      source.cycleSharedCredits ?? source.cycle_shared_credits
+    ),
+    cycleEvents: toNullableNumber(source.cycleEvents ?? source.cycle_events),
     quotaUnit: asString(source.quotaUnit ?? source.quota_unit) || null,
     quotaStatus: asString(source.quotaStatus ?? source.quota_status) || null,
     nextResetAt: asString(source.nextResetAt ?? source.next_reset_at) || null,

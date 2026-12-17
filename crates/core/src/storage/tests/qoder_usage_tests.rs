@@ -1,4 +1,4 @@
-use crate::storage::{QoderSyncState, QoderUsageEvent, Storage};
+use crate::storage::{QoderMember, QoderSyncState, QoderUsageEvent, Storage};
 
 fn usage_event(event_id: &str, model_tier: &str, credits: f64) -> QoderUsageEvent {
     QoderUsageEvent {
@@ -14,7 +14,91 @@ fn usage_event(event_id: &str, model_tier: &str, credits: f64) -> QoderUsageEven
         occurred_at: 1_790_000_000_000,
         day: "2026-10-10".to_string(),
         synced_at: 1_790_000_000,
+        resource_sources: Some("seat_subscription".to_string()),
     }
+}
+
+fn member(member_id: &str, name: &str) -> QoderMember {
+    QoderMember {
+        member_id: member_id.to_string(),
+        user_id: None,
+        name: Some(name.to_string()),
+        email: None,
+        role: Some("org_member".to_string()),
+        status: Some("ENABLED".to_string()),
+        joined_at: None,
+        deleted_at: None,
+        synced_at: 1_790_000_000,
+        plan_used: None,
+        plan_limit: None,
+        resource_package_used: None,
+        resource_package_limit: None,
+        total_used: None,
+        total_limit: None,
+        shared_used: None,
+        shared_limit: None,
+        quota_unit: None,
+        quota_status: None,
+        last_reset_at: None,
+        next_reset_at: None,
+        quota_synced_at: None,
+    }
+}
+
+#[test]
+fn prune_removes_members_absent_from_latest_sync() {
+    let storage = Storage::open_in_memory().expect("open");
+    storage.init().expect("init");
+
+    storage
+        .upsert_qoder_members(&[member("mem_1", "在职"), member("mem_2", "已删除")])
+        .expect("upsert");
+    assert_eq!(storage.count_qoder_members().expect("count"), 2);
+
+    let removed = storage
+        .prune_qoder_members(&["mem_1".to_string()])
+        .expect("prune");
+    assert_eq!(removed, 1);
+    assert_eq!(storage.count_qoder_members().expect("count"), 1);
+    let names = storage
+        .list_qoder_members()
+        .expect("list")
+        .into_iter()
+        .map(|item| item.name.unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["在职".to_string()]);
+}
+
+#[test]
+fn cycle_usage_is_not_capped_by_quota_limits() {
+    let storage = Storage::open_in_memory().expect("open");
+    storage.init().expect("init");
+
+    let mut seat = usage_event("evt_seat", "Ultimate", 3000.0);
+    seat.resource_sources = Some("seat_subscription".to_string());
+    let mut shared = usage_event("evt_shared", "Ultimate", 4399.02);
+    shared.resource_sources = Some("organization_shared".to_string());
+    let mut outside = usage_event("evt_old", "Ultimate", 999.0);
+    outside.occurred_at = 1_700_000_000_000;
+    storage
+        .upsert_qoder_usage_events(&[seat, shared, outside])
+        .expect("upsert");
+
+    let rows = storage
+        .qoder_member_cycle_usage(&[("mem_1".to_string(), 1_780_000_000_000)], 1_800_000_000_000)
+        .expect("cycle usage");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].member_id, "mem_1");
+    // 共享资源包限额调到 100 后，官方额度接口只报 100；事件聚合应还原真实消耗
+    assert!((rows[0].credits - 7399.02).abs() < 1e-6);
+    assert!((rows[0].shared_credits - 4399.02).abs() < 1e-6);
+    assert_eq!(rows[0].events, 2);
+
+    // 周期起点晚于事件时不应计入
+    let rows = storage
+        .qoder_member_cycle_usage(&[("mem_1".to_string(), 1_795_000_000_000)], 1_800_000_000_000)
+        .expect("cycle usage");
+    assert!(rows.is_empty());
 }
 
 #[test]

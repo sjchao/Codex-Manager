@@ -47,8 +47,25 @@ export function memberLabel(
   );
 }
 
+/** 配置管理员与目录成员不占席位、无 Credits 使用权限，不参与额度统计。 */
+const NON_BILLABLE_ROLES = new Set(["org_config_admin", "org_directory"]);
+
+/** 成员已移出组织时不参与额度统计。 */
+function isRemovedMember(member: QoderMemberQuota): boolean {
+  return (
+    Boolean(member.deletedAt) ||
+    String(member.status || "").trim().toUpperCase() === "DELETED"
+  );
+}
+
 /** 过滤不占席位（没有任何配额信息）的成员。 */
 export function hasSeatQuota(member: QoderMemberQuota): boolean {
+  if (isRemovedMember(member)) {
+    return false;
+  }
+  if (NON_BILLABLE_ROLES.has(String(member.role || "").trim())) {
+    return false;
+  }
   return (
     member.planUsed != null ||
     member.planLimit != null ||
@@ -97,8 +114,17 @@ function pickSharedPackageQuota(member: QoderMemberQuota): {
   return withData ?? { used: null, limit: null };
 }
 
-/** 当前周期已用总积分：套餐额度、资源包、共享资源包各来源已用量之和。 */
+/**
+ * 当前周期已用总积分。优先取按事件聚合的真实消耗：额度接口的 usedValue 会被截断到
+ * limitValue，把限额调小后消耗看起来就变少了。
+ */
 function memberPeriodCredits(member: QoderMemberQuota): number {
+  if (
+    typeof member.cycleCredits === "number" &&
+    Number.isFinite(member.cycleCredits)
+  ) {
+    return member.cycleCredits;
+  }
   const values = [member.planUsed, member.resourceUsed, member.sharedUsed].filter(
     (value): value is number => typeof value === "number" && Number.isFinite(value)
   );
@@ -162,6 +188,14 @@ export function MemberQuotaBarChart({
               memberLabel(member),
               `本周期已用总积分：${formatQuota(value)}${unit}`,
             ];
+            if (
+              typeof member.cycleSharedCredits === "number" &&
+              Number.isFinite(member.cycleSharedCredits)
+            ) {
+              tooltipLines.push(
+                `其中共享资源包：${formatQuota(member.cycleSharedCredits)}${unit}`
+              );
+            }
             if (hasQuotaValue(member.planUsed, member.planLimit)) {
               tooltipLines.push(
                 `套餐额度：${formatQuota(member.planUsed)} / ${formatQuota(
@@ -171,7 +205,7 @@ export function MemberQuotaBarChart({
             }
             if (hasQuotaValue(sharedPackage.used, sharedPackage.limit)) {
               tooltipLines.push(
-                `共享资源包：${formatQuota(sharedPackage.used)} / ${formatQuota(
+                `共享资源包额度：${formatQuota(sharedPackage.used)} / ${formatQuota(
                   sharedPackage.limit
                 )}`
               );
@@ -229,7 +263,7 @@ export function MemberQuotaBarChart({
         <span className="flex items-center gap-1">
           <span className="h-2 w-2 rounded-sm bg-red-500" />＞ {QUOTA_BASELINE}
         </span>
-        <span>纵轴为成员当前周期内已用总积分（套餐 + 资源包 + 共享资源包），按从大到小排序</span>
+        <span>纵轴为成员当前周期内实际消耗积分（按用量事件统计），按从大到小排序</span>
       </div>
     </div>
   );

@@ -215,7 +215,9 @@ export interface QoderMemberQuota {
   memberId: string;
   name: string | null;
   email: string | null;
+  role: string | null;
   status: string | null;
+  deletedAt: string | null;
   planUsed: number | null;
   planLimit: number | null;
   resourceUsed: number | null;
@@ -224,6 +226,9 @@ export interface QoderMemberQuota {
   totalLimit: number | null;
   sharedUsed: number | null;
   sharedLimit: number | null;
+  cycleCredits: number | null;
+  cycleSharedCredits: number | null;
+  cycleEvents: number | null;
   quotaUnit: string | null;
   quotaStatus: string | null;
   nextResetAt: string | null;

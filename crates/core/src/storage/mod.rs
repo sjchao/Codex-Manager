@@ -25,8 +25,8 @@ mod usage;
 pub use aggregate_apis::{normalize_allowed_api_key_ids, normalize_supported_models};
 pub use api_keys::{normalize_allowed_models, normalize_excluded_aggregate_api_ids};
 pub use qoder::{
-    QoderBucketUsageRow, QoderMember, QoderMemberQuota, QoderMemberUsageRow, QoderModelUsageRow,
-    QoderSyncState, QoderUsageEvent,
+    QoderBucketUsageRow, QoderMember, QoderMemberCycleUsageRow, QoderMemberQuota,
+    QoderMemberUsageRow, QoderModelUsageRow, QoderSyncState, QoderUsageEvent,
 };
 
 #[derive(Debug, Clone)]
@@ -857,6 +857,11 @@ impl Storage {
             include_str!("../../migrations/072_aggregate_api_allowed_platform_keys.sql"),
             |s| s.ensure_aggregate_api_allowed_api_key_ids_column(),
         )?;
+        self.apply_sql_or_compat_migration(
+            "073_qoder_usage_resource_sources",
+            include_str!("../../migrations/073_qoder_usage_resource_sources.sql"),
+            |s| s.ensure_qoder_usage_resource_sources_column(),
+        )?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;
         self.ensure_api_key_allowed_models_column()?;
@@ -880,6 +885,7 @@ impl Storage {
         self.ensure_request_log_sub2api_usage_columns()?;
         self.ensure_qoder_member_quota_columns()?;
         self.ensure_qoder_shared_package_columns()?;
+        self.ensure_qoder_usage_resource_sources_column()?;
         let _ = self.maintain_request_token_stats_if_due();
         Ok(())
     }
