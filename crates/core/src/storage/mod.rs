@@ -23,6 +23,7 @@ mod tokens;
 mod usage;
 
 pub use aggregate_apis::{normalize_allowed_api_key_ids, normalize_supported_models};
+pub use request_logs::{Sub2ApiUsageBatchResult, Sub2ApiUsageUpdate};
 pub use api_keys::{normalize_allowed_models, normalize_excluded_aggregate_api_ids};
 pub use qoder::{
     QoderBucketUsageRow, QoderMember, QoderMemberCycleUsageRow, QoderMemberQuota,
@@ -351,6 +352,19 @@ pub struct AggregateApiUsageSyncStatus {
     pub last_sync_at: Option<i64>,
     pub last_sync_status: Option<String>,
     pub last_sync_error: Option<String>,
+}
+
+/// 逐条成本回填的断点：记录已成功同步到的上游时间窗，避免高负载下重复翻页。
+#[derive(Debug, Clone, Default)]
+pub struct AggregateApiUsageSyncCursor {
+    pub aggregate_api_id: String,
+    pub window_start_date: String,
+    pub window_end_date: String,
+    pub last_recorded_at: Option<i64>,
+    pub pages_synced: i64,
+    pub records_synced: i64,
+    pub completed_at: Option<i64>,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -862,6 +876,9 @@ impl Storage {
             include_str!("../../migrations/073_qoder_usage_resource_sources.sql"),
             |s| s.ensure_qoder_usage_resource_sources_column(),
         )?;
+        self.apply_compat_migration("074_aggregate_api_usage_sync_state", |s| {
+            s.ensure_aggregate_api_usage_tables()
+        })?;
         self.ensure_api_key_rotation_columns()?;
         self.ensure_api_key_group_name_column()?;
         self.ensure_api_key_allowed_models_column()?;

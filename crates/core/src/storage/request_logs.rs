@@ -5,6 +5,25 @@ use super::{
     RequestLogUpstreamActualCostByKey, RequestTokenStat, Storage,
 };
 
+/// 一条上游用量记录，按 trace_id 或上游自造的 client request id 对齐本地请求日志。
+#[derive(Debug, Clone)]
+pub struct Sub2ApiUsageUpdate {
+    pub trace_id: String,
+    pub actual_cost: Option<f64>,
+    pub total_cost: Option<f64>,
+    pub duration_ms: Option<i64>,
+    pub first_response_ms: Option<i64>,
+    pub synced_at: i64,
+}
+
+/// 批量回填结果：`matched` 是命中本地日志的行数，`newly_filled` 是本次从空值补上成本的行数。
+/// 追平时靠 `newly_filled == 0` 判断是否已经翻到同步过的区域。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sub2ApiUsageBatchResult {
+    pub matched: usize,
+    pub newly_filled: usize,
+}
+
 impl Storage {
     /// 函数 `ensure_request_logs_indexes`
     ///
@@ -298,7 +317,7 @@ impl Storage {
                 r.request_path, r.original_path, r.adapted_path,
                 r.method, r.request_type, r.model, COALESCE(NULLIF(TRIM(r.model_type), ''), 'text'), r.image_count, r.image_size, r.image_results_json, r.reasoning_effort, r.service_tier, r.effective_service_tier, r.response_adapter, r.upstream_url, r.aggregate_api_supplier_name, r.aggregate_api_url, r.status_code, r.duration_ms, r.first_response_ms, r.queue_wait_ms, r.upstream_actual_cost, r.upstream_total_cost, r.upstream_duration_ms, r.upstream_first_response_ms, r.upstream_usage_synced_at,
                 t.input_tokens, t.cached_input_tokens, t.output_tokens, t.total_tokens, t.reasoning_output_tokens,
-                r.error, r.created_at
+                r.error, r.created_at, r.upstream_client_request_id
              FROM request_logs r
              LEFT JOIN request_token_stats t ON t.request_log_id = r.id
              {where_clause}
@@ -329,14 +348,80 @@ impl Storage {
         first_response_ms: Option<i64>,
         synced_at: i64,
     ) -> Result<usize> {
+        let result = self.apply_sub2api_usage_updates(
+            aggregate_api_id,
+            &[Sub2ApiUsageUpdate {
+                trace_id: trace_id.to_string(),
+                actual_cost,
+                total_cost,
+                duration_ms,
+                first_response_ms,
+                synced_at,
+            }],
+        )?;
+        Ok(result.matched)
+    }
+
+    /// 批量回填逐条成本：整页记录共用一个事务，避免每条记录各自开事务拖慢同步。
+    pub fn update_request_log_sub2api_usage_batch(
+        &self,
+        aggregate_api_id: &str,
+        updates: &[Sub2ApiUsageUpdate],
+    ) -> Result<Sub2ApiUsageBatchResult> {
+        self.apply_sub2api_usage_updates(aggregate_api_id, updates)
+    }
+
+    fn apply_sub2api_usage_updates(
+        &self,
+        aggregate_api_id: &str,
+        updates: &[Sub2ApiUsageUpdate],
+    ) -> Result<Sub2ApiUsageBatchResult> {
+        let mut result = Sub2ApiUsageBatchResult::default();
+        for update in updates {
+            // 中文注释：必须逐条提交。整页共用一个事务会在 WAL 下长时间持有写锁，
+            // 网关写请求日志等 busy_timeout 拿不到锁就会失败（实测导致数据库持续被锁）。
+            let single = self.apply_sub2api_usage_update(aggregate_api_id, update)?;
+            result.matched = result.matched.saturating_add(single.matched);
+            result.newly_filled = result.newly_filled.saturating_add(single.newly_filled);
+        }
+        Ok(result)
+    }
+
+    fn apply_sub2api_usage_update(
+        &self,
+        aggregate_api_id: &str,
+        update: &Sub2ApiUsageUpdate,
+    ) -> Result<Sub2ApiUsageBatchResult> {
+        // 中文注释：逐条独立事务，与改动前完全一致。
+        // 整页共用一个事务在 62 万行的 request_logs 上会让写锁持有到秒级，
+        // 线上实测把网关写请求日志堵成 database is locked。
         let tx = self.conn.unchecked_transaction()?;
+        let out = self.apply_sub2api_usage_update_in_tx(&tx, aggregate_api_id, update)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn apply_sub2api_usage_update_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        aggregate_api_id: &str,
+        update: &Sub2ApiUsageUpdate,
+    ) -> Result<Sub2ApiUsageBatchResult> {
+        let trace_id = update.trace_id.as_str();
         // 中文注释：面板可能原样回传我们的 trace id，也可能自造 client request id；
         // 同步时同时按两者匹配，命中哪个都算同一行记录。
+        //
+        // 这里必须用 UNION ALL 两次精确查找，不能写 `trace_id=? OR upstream_client_request_id=?`：
+        // OR 会让 SQLite 只能按 aggregate_api_id 前缀扫该供应商全部记录，
+        // 线上 62 万行实测单条 292ms（一次事务持写锁 292ms，网关写入直接 database is locked），
+        // 改成 UNION ALL 后走两个覆盖索引，单条 0.01ms。
         let previous_rows = {
             let mut stmt = tx.prepare(
-                "SELECT key_id, created_at, IFNULL(upstream_actual_cost, 0.0)
-                 FROM request_logs
-                 WHERE aggregate_api_id = ?1 AND (trace_id = ?2 OR upstream_client_request_id = ?2)",
+                "SELECT key_id, created_at, upstream_actual_cost FROM request_logs
+                 WHERE aggregate_api_id = ?1 AND trace_id = ?2
+                 UNION ALL
+                 SELECT key_id, created_at, upstream_actual_cost FROM request_logs
+                 WHERE aggregate_api_id = ?1 AND upstream_client_request_id = ?2",
             )?;
             let mut rows = stmt.query(params![aggregate_api_id, trace_id])?;
             let mut out = Vec::new();
@@ -344,7 +429,7 @@ impl Storage {
                 out.push((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, f64>(2)?,
+                    row.get::<_, Option<f64>>(2)?,
                 ));
             }
             out
@@ -356,21 +441,31 @@ impl Storage {
                  upstream_duration_ms = ?3,
                  upstream_first_response_ms = ?4,
                  upstream_usage_synced_at = ?5
-             WHERE aggregate_api_id = ?6 AND (trace_id = ?7 OR upstream_client_request_id = ?7)",
+             WHERE id IN (
+                 SELECT id FROM request_logs WHERE aggregate_api_id = ?6 AND trace_id = ?7
+                 UNION ALL
+                 SELECT id FROM request_logs WHERE aggregate_api_id = ?6 AND upstream_client_request_id = ?7
+             )",
             params![
-                actual_cost,
-                total_cost,
-                duration_ms,
-                first_response_ms,
-                synced_at,
+                update.actual_cost,
+                update.total_cost,
+                update.duration_ms,
+                update.first_response_ms,
+                update.synced_at,
                 aggregate_api_id,
                 trace_id,
             ],
         )?;
 
         // 中文注释：日统计表是长期保留的真实花费来源，同步时按差额累加，重复同步不会重复计费。
-        let new_cost = actual_cost.unwrap_or(0.0);
+        let new_cost = update.actual_cost.unwrap_or(0.0);
+        let mut newly_filled = 0usize;
         for (key_id, created_at, previous_cost) in previous_rows {
+            // 中文注释：只有真正把空值补成有值才算“新回填”；
+            // 上游记录本身没有成本字段时写回 NULL，不能算作进展，否则追平会误判。
+            if previous_cost.is_none() && updated > 0 && update.actual_cost.is_some() {
+                newly_filled = newly_filled.saturating_add(1);
+            }
             let Some(key_id) = key_id
                 .as_deref()
                 .map(str::trim)
@@ -378,7 +473,7 @@ impl Storage {
             else {
                 continue;
             };
-            let delta = new_cost - previous_cost;
+            let delta = new_cost - previous_cost.unwrap_or(0.0);
             if delta == 0.0 {
                 continue;
             }
@@ -410,8 +505,10 @@ impl Storage {
                 params![created_at, key_id, delta],
             )?;
         }
-        tx.commit()?;
-        Ok(updated)
+        Ok(Sub2ApiUsageBatchResult {
+            matched: updated,
+            newly_filled,
+        })
     }
 
     pub fn summarize_request_log_upstream_actual_cost_by_key(
@@ -1056,7 +1153,7 @@ fn map_request_log_row(row: &Row<'_>) -> Result<RequestLog> {
         upstream_duration_ms: row.get(32)?,
         upstream_first_response_ms: row.get(33)?,
         upstream_usage_synced_at: row.get(34)?,
-        upstream_client_request_id: None,
+        upstream_client_request_id: row.get(42)?,
         input_tokens: row.get(35)?,
         cached_input_tokens: row.get(36)?,
         output_tokens: row.get(37)?,

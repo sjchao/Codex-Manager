@@ -3,7 +3,10 @@ use codexmanager_core::rpc::types::{
     AggregateApiPlatformKeyUsageDailySummary, AggregateApiUsageDailySummary,
     AggregateApiUsageSummaryResult,
 };
-use codexmanager_core::storage::{now_ts, AggregateApi, AggregateApiDailyUsage, Storage};
+use codexmanager_core::storage::{
+    now_ts, AggregateApi, AggregateApiDailyUsage, AggregateApiUsageSyncCursor, Storage,
+    Sub2ApiUsageUpdate,
+};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -22,14 +25,26 @@ const SUB2API_KEYS_PAGE_SIZE: usize = 1000;
 const SUB2API_KEYS_MAX_PAGES: usize = 5;
 const SUB2API_TOKEN_REFRESH_AHEAD_SECS: i64 = 300;
 const SUB2API_USAGE_POLL_INTERVAL: Duration = Duration::from_secs(60);
-// 中文注释：10 分钟一轮整轮同步：账号汇总、每日用量与全量翻页补齐积压。
+// 中文注释：账号汇总与每日用量仍按 10 分钟一轮；逐条回填每分钟都跑，积压由追平逻辑负责。
 const SUB2API_FULL_SYNC_INTERVAL: Duration = Duration::from_secs(600);
+// 中文注释：翻页失败（429/网络抖动）时的重试次数与退避基数。
+const SUB2API_USAGE_MAX_RETRIES: usize = 3;
+const SUB2API_USAGE_RETRY_BASE_DELAY: Duration = Duration::from_millis(800);
+const SUB2API_USAGE_RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
+// 中文注释：上游静默截断 page_size 时返回的条数远小于请求值，必须识别出来继续翻页。
+const SUB2API_USAGE_MIN_TRUNCATION_RATIO: usize = 2;
+// 中文注释：连续这么多页都没有补上新成本，就认为已翻到同步过的区域，避免空转翻满 MAX_PAGES。
+const SUB2API_USAGE_IDLE_PAGE_LIMIT: usize = 2;
 
 static SUB2API_USAGE_POLLING_STARTED: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug)]
 enum UsageHttpError {
     Unauthorized,
+    RateLimited(String),
+    /// 瞬时故障（网络抖动、5xx、响应体截断），退避重试后可恢复。
+    Transient(String),
+    /// 确定性失败（4xx、业务错误），重试无意义，直接上报。
     Failed(String),
 }
 
@@ -151,7 +166,7 @@ fn store_usage_api_key_id(origin: &str, api_key: &str, api_key_id: i64) {
 fn call_json(builder: RequestBuilder) -> Result<Value, UsageHttpError> {
     let response = builder
         .send()
-        .map_err(|err| UsageHttpError::Failed(format!("request failed: {err}")))?;
+        .map_err(|err| UsageHttpError::Transient(format!("request failed: {err}")))?;
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED {
         let message = response
@@ -164,6 +179,24 @@ fn call_json(builder: RequestBuilder) -> Result<Value, UsageHttpError> {
         }
         return Err(UsageHttpError::Unauthorized);
     }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let message = match retry_after {
+            Some(seconds) => format!("endpoint returned HTTP 429 (retry-after {seconds}s)"),
+            None => "endpoint returned HTTP 429".to_string(),
+        };
+        return Err(UsageHttpError::RateLimited(message));
+    }
+    if status.is_server_error() {
+        return Err(UsageHttpError::Transient(format!(
+            "endpoint returned HTTP {}",
+            status.as_u16()
+        )));
+    }
     if !status.is_success() {
         return Err(UsageHttpError::Failed(format!(
             "endpoint returned HTTP {}",
@@ -172,7 +205,7 @@ fn call_json(builder: RequestBuilder) -> Result<Value, UsageHttpError> {
     }
     let payload = response
         .json::<Value>()
-        .map_err(|err| UsageHttpError::Failed(format!("invalid JSON response: {err}")))?;
+        .map_err(|err| UsageHttpError::Transient(format!("invalid JSON response: {err}")))?;
     if !is_success_payload(&payload) {
         return Err(UsageHttpError::Failed(
             "endpoint returned an unsuccessful Sub2API result".to_string(),
@@ -181,9 +214,43 @@ fn call_json(builder: RequestBuilder) -> Result<Value, UsageHttpError> {
     Ok(payload)
 }
 
+/// 仅对瞬时故障（限流、网络抖动、5xx）退避重试；
+/// 401 交给调用方刷新 token，4xx/业务错误属于确定性失败，重试只会白白占用限流配额。
+fn call_json_with_retry(
+    build: impl Fn() -> RequestBuilder,
+    user_agent: Option<&str>,
+) -> Result<Value, UsageHttpError> {
+    let mut attempt = 0usize;
+    loop {
+        match call_json(with_user_agent(build(), user_agent)) {
+            Ok(payload) => return Ok(payload),
+            Err(error @ UsageHttpError::RateLimited(_))
+            | Err(error @ UsageHttpError::Transient(_)) => {
+                if attempt >= SUB2API_USAGE_MAX_RETRIES {
+                    return Err(error);
+                }
+                attempt += 1;
+                let backoff = SUB2API_USAGE_RETRY_BASE_DELAY
+                    .saturating_mul(1u32 << (attempt - 1))
+                    .min(SUB2API_USAGE_RETRY_MAX_DELAY);
+                log::warn!(
+                    "event=sub2api_usage_request_retry attempt={} backoff_ms={} err={}",
+                    attempt,
+                    backoff.as_millis(),
+                    error_text(error)
+                );
+                thread::sleep(backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn error_text(error: UsageHttpError) -> String {
     match error {
         UsageHttpError::Unauthorized => "endpoint returned HTTP 401".to_string(),
+        UsageHttpError::RateLimited(message) => message,
+        UsageHttpError::Transient(message) => message,
         UsageHttpError::Failed(message) => message,
     }
 }
@@ -252,10 +319,13 @@ fn fetch_daily_usage(
     origin: &str,
     api_key: &str,
 ) -> Result<Value, String> {
-    call_json(
-        client
-            .get(format!("{origin}/v1/usage"))
-            .bearer_auth(api_key.trim()),
+    call_json_with_retry(
+        || {
+            client
+                .get(format!("{origin}/v1/usage"))
+                .bearer_auth(api_key.trim())
+        },
+        None,
     )
     .map_err(error_text)
 }
@@ -366,17 +436,17 @@ fn resolve_usage_api_key_id(
     let mut refreshed_after_401 = false;
     let mut page = 1usize;
     while page <= SUB2API_KEYS_MAX_PAGES {
-        let result = call_json(
-            with_user_agent(
+        let result = call_json_with_retry(
+            || {
                 client
                     .get(format!("{origin}/api/v1/keys"))
                     .bearer_auth(auth_token.as_str())
                     .query(&[
                         ("page", page.to_string()),
                         ("page_size", SUB2API_KEYS_PAGE_SIZE.to_string()),
-                    ]),
-                user_agent,
-            ),
+                    ])
+            },
+            user_agent,
         );
         match result {
             Ok(payload) => {
@@ -422,6 +492,7 @@ fn resolve_usage_api_key_id(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_usage_page(
     client: &Client,
     origin: &str,
@@ -441,15 +512,26 @@ fn fetch_usage_page(
     if let Some(api_key_id) = api_key_id {
         query.push(("api_key_id", api_key_id.to_string()));
     }
-    call_json(
-        with_user_agent(
+    call_json_with_retry(
+        || {
             client
                 .get(format!("{origin}/api/v1/usage"))
                 .bearer_auth(auth_token)
-                .query(&query),
-            user_agent,
-        ),
+                .query(&query)
+        },
+        user_agent,
     )
+}
+
+/// 一轮逐条回填的结果，供调用方决定状态与是否继续追平。
+#[derive(Debug, Default, Clone, Copy)]
+struct UsageSyncOutcome {
+    pages: usize,
+    records: usize,
+    matched: usize,
+    newly_filled: usize,
+    /// true 表示已翻到末尾或已翻到同步过的区域，没有遗漏页。
+    reached_end: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,14 +540,13 @@ fn sync_request_usage(
     client: &Client,
     origin: &str,
     aggregate_api_id: &str,
-    api_key: Option<&str>,
+    api_keys: &[String],
     token_owner: UsageTokenOwner<'_>,
     auth_token: &mut String,
     refresh_token: &mut Option<String>,
     token_expires_at: &mut Option<i64>,
-    full_sync: bool,
     user_agent: Option<&str>,
-) -> Result<(), String> {
+) -> Result<UsageSyncOutcome, String> {
     let near_expiry = token_expires_at.is_some_and(|expires_at| {
         expires_at <= now_ts().saturating_add(SUB2API_TOKEN_REFRESH_AHEAD_SECS)
     }) || (token_expires_at.is_none()
@@ -483,41 +564,65 @@ fn sync_request_usage(
         )?;
     }
 
-    let api_key_id = api_key.and_then(|api_key| {
-        resolve_usage_api_key_id(
+    // 中文注释：网关轮询全部密钥转发，只按第一把 key 过滤会漏掉其余密钥的用量；
+    // 这里给每把密钥都解析 api_key_id，全部解析成功才逐 key 拉取，否则退回不带过滤的全量拉取。
+    let mut api_key_ids = Vec::new();
+    let mut all_resolved = !api_keys.is_empty();
+    for api_key in api_keys {
+        match resolve_usage_api_key_id(
             storage,
             client,
             origin,
             aggregate_api_id,
-            api_key,
+            api_key.as_str(),
             token_owner,
             auth_token,
             refresh_token,
             token_expires_at,
             user_agent,
-        )
-    });
+        ) {
+            Some(api_key_id) => api_key_ids.push(api_key_id),
+            None => {
+                all_resolved = false;
+                break;
+            }
+        }
+    }
+    let filters: Vec<Option<i64>> = if all_resolved {
+        api_key_ids.into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
 
-    // 中文注释：列表按 created_at 倒序，第 1 页就是最新记录；每分钟只拉第 1 页，
-    // 无论历史积压多少，新记录都能在一轮内回填。整轮（每 10 分钟）再翻页补齐积压与迟到账单。
+    // 中文注释：窗口取“昨天到今天”，跨零点时上一轮的记录仍能回填。
     let today = Local::now().date_naive();
     let start_date = (today - ChronoDuration::days(1)).format("%F").to_string();
     let end_date = today.format("%F").to_string();
-    sync_usage_pages(
-        storage,
-        client,
-        origin,
-        aggregate_api_id,
-        token_owner,
-        auth_token,
-        refresh_token,
-        token_expires_at,
-        start_date.as_str(),
-        end_date.as_str(),
-        api_key_id,
-        full_sync,
-        user_agent,
-    )
+
+    let mut outcome = UsageSyncOutcome::default();
+    outcome.reached_end = true;
+    for api_key_id in filters {
+        let result = sync_usage_pages(
+            storage,
+            client,
+            origin,
+            aggregate_api_id,
+            token_owner,
+            auth_token,
+            refresh_token,
+            token_expires_at,
+            start_date.as_str(),
+            end_date.as_str(),
+            api_key_id,
+            user_agent,
+        )?;
+        outcome.pages = outcome.pages.saturating_add(result.pages);
+        outcome.records = outcome.records.saturating_add(result.records);
+        outcome.matched = outcome.matched.saturating_add(result.matched);
+        outcome.newly_filled = outcome.newly_filled.saturating_add(result.newly_filled);
+        outcome.reached_end = outcome.reached_end && result.reached_end;
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,14 +638,14 @@ fn sync_usage_pages(
     start_date: &str,
     end_date: &str,
     api_key_id: Option<i64>,
-    full_sync: bool,
     user_agent: Option<&str>,
-) -> Result<(), String> {
+) -> Result<UsageSyncOutcome, String> {
     let mut api_key_id = api_key_id;
-    let max_pages = if full_sync { SUB2API_USAGE_MAX_PAGES } else { 1 };
     let mut refreshed_after_401 = false;
-    let mut processed = 0usize;
-    for page in 1..=max_pages {
+    let mut outcome = UsageSyncOutcome::default();
+    let mut idle_pages = 0usize;
+
+    for page in 1..=SUB2API_USAGE_MAX_PAGES {
         let payload = match fetch_usage_page(
             client,
             origin,
@@ -598,9 +703,17 @@ fn sync_usage_pages(
             }
             Err(error) => return Err(error_text(error)),
         };
+
         let items = usage_items(&payload);
         let item_count = items.len();
-        for item in items {
+        if item_count == 0 {
+            outcome.reached_end = true;
+            return Ok(outcome);
+        }
+
+        let synced_at = now_ts();
+        let mut updates = Vec::with_capacity(item_count);
+        for item in &items {
             let Some(request_id) = read_string(field(item, &["request_id", "requestId"])) else {
                 continue;
             };
@@ -611,31 +724,67 @@ fn sync_usage_pages(
             if trace_id.is_empty() {
                 continue;
             }
-            storage
-                .update_request_log_sub2api_usage_by_trace_id(
-                    aggregate_api_id,
-                    trace_id,
-                    read_number(field(item, &["actual_cost", "actualCost"])),
-                    read_number(field(item, &["total_cost", "totalCost"])),
-                    read_i64(field(item, &["duration_ms", "durationMs"])),
-                    read_i64(field(item, &["first_token_ms", "firstTokenMs"])),
-                    now_ts(),
-                )
-                .map_err(|err| format!("update request log Sub2API usage failed: {err}"))?;
+            updates.push(Sub2ApiUsageUpdate {
+                trace_id: trace_id.to_string(),
+                actual_cost: read_number(field(item, &["actual_cost", "actualCost"])),
+                total_cost: read_number(field(item, &["total_cost", "totalCost"])),
+                duration_ms: read_i64(field(item, &["duration_ms", "durationMs"])),
+                first_response_ms: read_i64(field(item, &["first_token_ms", "firstTokenMs"])),
+                synced_at,
+            });
         }
-        processed = processed.saturating_add(item_count);
+        let applied = storage
+            .update_request_log_sub2api_usage_batch(aggregate_api_id, updates.as_slice())
+            .map_err(|err| format!("update request log Sub2API usage failed: {err}"))?;
+
+        outcome.pages = outcome.pages.saturating_add(1);
+        outcome.records = outcome.records.saturating_add(item_count);
+        outcome.matched = outcome.matched.saturating_add(applied.matched);
+        outcome.newly_filled = outcome.newly_filled.saturating_add(applied.newly_filled);
+
         let total = request_total(&payload);
-        // 中文注释：不足一页或已覆盖 total，说明窗口内没有更多记录。
-        if item_count < SUB2API_USAGE_PAGE_SIZE || total.is_some_and(|total| processed >= total) {
-            return Ok(());
+        // 中文注释：上游静默截断 page_size 时 item_count 会远小于请求值，绝不能凭“不足一页”判定到末尾，
+        // 否则永远停在第 1 页。改用 total 与“连续多页无进展”判断。
+        if total.is_some_and(|total| outcome.records >= total) {
+            outcome.reached_end = true;
+            return Ok(outcome);
+        }
+        // 中文注释：连续多页没有补上任何新成本就停——对应已同步过的区域，或上游根本不计费的请求。
+        // 不在这里查本地缺口：62 万行的 request_logs 上每页全表扫一次的开销远大于收益。
+        if applied.newly_filled == 0 {
+            idle_pages = idle_pages.saturating_add(1);
+        } else {
+            idle_pages = 0;
+        }
+        if idle_pages >= SUB2API_USAGE_IDLE_PAGE_LIMIT {
+            outcome.reached_end = true;
+            return Ok(outcome);
+        }
+        if item_count < SUB2API_USAGE_PAGE_SIZE
+            && item_count < SUB2API_USAGE_PAGE_SIZE / SUB2API_USAGE_MIN_TRUNCATION_RATIO
+        {
+            log::warn!(
+                "event=sub2api_usage_page_truncated aggregate_api_id={} page={} items={} requested={} total={:?}",
+                aggregate_api_id,
+                page,
+                item_count,
+                SUB2API_USAGE_PAGE_SIZE,
+                total
+            );
         }
     }
-    if full_sync {
-        return Err(format!(
-            "Sub2API usage records exceed the sync cap of {SUB2API_USAGE_MAX_PAGES} pages"
-        ));
-    }
-    Ok(())
+
+    // 中文注释：触顶说明本轮没翻完，不算失败；下一轮从第 1 页继续追，直到补满为止。
+    outcome.reached_end = false;
+    log::warn!(
+        "event=sub2api_usage_sync_incomplete aggregate_api_id={} pages={} records={} matched={} newly_filled={}",
+        aggregate_api_id,
+        outcome.pages,
+        outcome.records,
+        outcome.matched,
+        outcome.newly_filled
+    );
+    Ok(outcome)
 }
 
 fn sync_one_aggregate_api_usage(
@@ -659,10 +808,10 @@ fn sync_one_aggregate_api_usage(
             (credential.auth_token, credential.refresh_token, credential.token_expires_at, UsageTokenOwner::AggregateApi(api.id.as_str()))
         }
     };
-    let api_key = storage
+    // 中文注释：网关按顺序轮询全部密钥，用量同步必须覆盖每一把，否则非首把密钥的请求永远缺成本。
+    let api_keys = storage
         .list_aggregate_api_secrets(api.id.as_str())
-        .ok()
-        .and_then(|secrets| secrets.into_iter().next());
+        .unwrap_or_default();
     let origin = sub2api_origin_from_url(bound_account.as_ref().map(|a| a.base_url.as_str()).unwrap_or(api.url.as_str()))?;
     let client = crate::gateway::fresh_upstream_client_with_timeout(Duration::from_secs(30));
     let today = Local::now().date_naive().format("%F").to_string();
@@ -671,11 +820,11 @@ fn sync_one_aggregate_api_usage(
     let mut token_expires_at = credential.2;
 
     let daily_result = if full_sync {
-        match api_key.as_deref() {
+        match api_keys.first().map(String::as_str) {
             Some(api_key) if bound_account.is_none() => fetch_daily_usage(&client, origin.as_str(), api_key).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
             // 中文注释：面板的 /api/v1/usage/stats 不认 period=day，会退化成近 7 天口径；改取面板首页统计，
             // 它的 today_actual_cost/today_cost/today_requests 才是当日数据（账号汇总用的也是这个接口）。
-            _ => call_json(with_user_agent(client.get(format!("{origin}/api/v1/usage/dashboard/stats")).bearer_auth(auth_token.as_str()), user_agent)).map_err(error_text).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
+            _ => call_json_with_retry(|| client.get(format!("{origin}/api/v1/usage/dashboard/stats")).bearer_auth(auth_token.as_str()), user_agent).map_err(error_text).and_then(|payload| persist_daily_usage(storage, api.id.as_str(), &payload, today.as_str())),
         }
     } else {
         Ok(())
@@ -685,19 +834,19 @@ fn sync_one_aggregate_api_usage(
         &client,
         origin.as_str(),
         api.id.as_str(),
-        api_key.as_deref(),
+        api_keys.as_slice(),
         credential.3,
         &mut auth_token,
         &mut refresh_token,
         &mut token_expires_at,
-        full_sync,
         user_agent,
     );
 
     match (daily_result, request_result) {
-        (Ok(()), Ok(())) => {
+        (Ok(()), Ok(outcome)) => {
+            persist_sync_cursor(storage, api.id.as_str(), &outcome);
             storage
-                .update_aggregate_api_usage_sync_status(api.id.as_str(), "success", None)
+                .record_aggregate_api_usage_sync_status(api.id.as_str(), "success", None)
                 .map_err(|err| format!("update Sub2API sync status failed: {err}"))?;
             Ok(())
         }
@@ -711,8 +860,9 @@ fn sync_one_aggregate_api_usage(
             }
             let status = if errors.len() == 2 { "failed" } else { "partial" };
             let message = errors.join("; ");
+            // 中文注释：凭证表为空时旧实现写状态等于静默失败，这里落到独立表保证可观测。
             storage
-                .update_aggregate_api_usage_sync_status(
+                .record_aggregate_api_usage_sync_status(
                     api.id.as_str(),
                     status,
                     Some(message.as_str()),
@@ -721,6 +871,38 @@ fn sync_one_aggregate_api_usage(
             Err(message)
         }
     }
+}
+
+/// 把本轮追平进度落库；失败只记日志，不影响主流程。
+fn persist_sync_cursor(storage: &Storage, aggregate_api_id: &str, outcome: &UsageSyncOutcome) {
+    let today = Local::now().date_naive();
+    // 中文注释：这里不查本地缺口——62 万行的 request_logs 上每轮全表扫一次得不偿失。
+    let cursor = AggregateApiUsageSyncCursor {
+        aggregate_api_id: aggregate_api_id.to_string(),
+        window_start_date: (today - ChronoDuration::days(1)).format("%F").to_string(),
+        window_end_date: today.format("%F").to_string(),
+        last_recorded_at: Some(now_ts()),
+        pages_synced: outcome.pages as i64,
+        records_synced: outcome.records as i64,
+        completed_at: outcome.reached_end.then(now_ts),
+        updated_at: now_ts(),
+    };
+    if let Err(err) = storage.upsert_aggregate_api_usage_sync_cursor(&cursor) {
+        log::warn!(
+            "event=sub2api_usage_cursor_persist_failed aggregate_api_id={} err={}",
+            aggregate_api_id,
+            err
+        );
+    }
+    log::info!(
+        "event=sub2api_usage_synced aggregate_api_id={} pages={} records={} matched={} newly_filled={} reached_end={}",
+        aggregate_api_id,
+        outcome.pages,
+        outcome.records,
+        outcome.matched,
+        outcome.newly_filled,
+        outcome.reached_end
+    );
 }
 
 pub(crate) fn save_aggregate_api_usage_credentials(
@@ -904,7 +1086,7 @@ pub(crate) fn ensure_aggregate_api_usage_polling() {
                         last_full_sync = Some(Instant::now());
                         let _ = crate::sub2api::sync_all_sub2api_accounts();
                     }
-                    // 中文注释：每分钟只拉最新一页逐条回填；账号汇总、每日用量与翻页补齐随 10 分钟整轮执行。
+                    // 中文注释：每分钟都做逐条追平回填（带翻页与退避）；账号汇总与每日用量随 10 分钟整轮执行。
                     if let Err(error) = sync_aggregate_api_usage(full_sync_due) {
                         log::warn!("event=sub2api_usage_polling_failed err={}", error);
                     }
@@ -918,8 +1100,99 @@ pub(crate) fn ensure_aggregate_api_usage_polling() {
 mod tests {
     use super::{
         find_api_key_id, is_success_payload, normalize_token_expires_at, persist_daily_usage,
-        sub2api_origin_from_url, usage_items,
+        sub2api_origin_from_url, sync_usage_pages, SUB2API_USAGE_IDLE_PAGE_LIMIT,
+        SUB2API_USAGE_MAX_PAGES,
     };
+    use codexmanager_core::storage::{now_ts, RequestLog, Storage};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tiny_http::{Response, Server, StatusCode as TinyStatusCode};
+
+    fn unique_temp_db_path() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("codexmanager-usage-sync-{nanos}.db"))
+    }
+
+    /// 已回填成本的记录数；与本地种子总数相减即缺口，避免在 storage 层保留只给测试用的查询。
+    fn count_backfilled(storage: &Storage, _api_id: &str) -> i64 {
+        storage
+            .summarize_request_log_upstream_actual_cost_by_key(0, now_ts() + 60)
+            .expect("summarize")
+            .iter()
+            .filter(|item| item.key_id == "gk_usage")
+            .map(|item| item.request_count)
+            .sum()
+    }
+
+    fn seed_request_logs(storage: &Storage, api_id: &str, count: usize) {
+        let created_at = now_ts();
+        for index in 0..count {
+            storage
+                .insert_request_log(&RequestLog {
+                    trace_id: Some(format!("trc-{index:05}")),
+                    aggregate_api_id: Some(api_id.to_string()),
+                    key_id: Some("gk_usage".to_string()),
+                    request_path: "/v1/responses".to_string(),
+                    method: "POST".to_string(),
+                    created_at,
+                    ..Default::default()
+                })
+                .expect("insert request log");
+        }
+    }
+
+    /// 起一个 mock 面板：按给定规则返回用量页，用完即退出。
+    fn spawn_usage_server<F>(handle_request: F) -> (String, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&tiny_http::Request) -> (u16, String) + Send + 'static,
+    {
+        let server = Server::http("127.0.0.1:0").expect("start mock usage server");
+        let addr = format!("http://{}", server.server_addr());
+        let join = std::thread::spawn(move || {
+            // 中文注释：等待窗口要覆盖退避重试间隔，否则 429 重试时 server 已退出。
+            for _ in 0..SUB2API_USAGE_MAX_PAGES {
+                let Ok(Some(request)) = server.recv_timeout(Duration::from_secs(3)) else {
+                    break;
+                };
+                let (status, body) = handle_request(&request);
+                let response = Response::from_string(body).with_status_code(TinyStatusCode(status));
+                let _ = request.respond(response);
+            }
+        });
+        (addr, join)
+    }
+
+    fn sync_usage_pages_result(
+        storage: &Storage,
+        origin: &str,
+        api_id: &str,
+    ) -> Result<super::UsageSyncOutcome, String> {
+        let client = crate::gateway::fresh_upstream_client_with_timeout(Duration::from_secs(5));
+        let mut auth_token = "token".to_string();
+        let mut refresh_token = None;
+        let mut token_expires_at = None;
+        sync_usage_pages(
+            storage,
+            &client,
+            origin,
+            api_id,
+            super::UsageTokenOwner::AggregateApi(api_id),
+            &mut auth_token,
+            &mut refresh_token,
+            &mut token_expires_at,
+            "2026-01-01",
+            "2026-12-31",
+            None,
+            None,
+        )
+    }
+
+    fn run_sync(storage: &Storage, origin: &str, api_id: &str) -> super::UsageSyncOutcome {
+        sync_usage_pages_result(storage, origin, api_id).expect("sync usage pages")
+    }
 
     #[test]
     fn usage_origin_drops_upstream_v1_path() {
@@ -927,6 +1200,221 @@ mod tests {
             sub2api_origin_from_url("https://sub2api.example:8443/v1").expect("origin"),
             "https://sub2api.example:8443"
         );
+    }
+
+    /// 复现报告中的核心故障：上游静默截断 page_size（只回 3 条且带 total），
+    /// 旧逻辑因 item_count < PAGE_SIZE 永远停在第 1 页，只能补到最新 3 条。
+    #[test]
+    fn usage_sync_keeps_paging_when_upstream_truncates_page_size() {
+        let _guard = crate::test_env_guard();
+        let db_path = unique_temp_db_path();
+        let previous_db_path = std::env::var("CODEXMANAGER_DB_PATH").ok();
+        std::env::set_var("CODEXMANAGER_DB_PATH", &db_path);
+
+        let storage = Storage::open(&db_path).expect("open storage");
+        storage.init().expect("init schema");
+        let api_id = "agg-truncate";
+        let total_records = 12usize;
+        seed_request_logs(&storage, api_id, total_records);
+
+        let (origin, join) = spawn_usage_server(move |request| {
+            let url = request.url().to_string();
+            let page = url
+                .split("page=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1);
+            // 中文注释：上游把 page_size 截断成 3 条/页，但 total 仍是全量。
+            let page_size = 3usize;
+            let start = (page - 1) * page_size;
+            let items = (start..(start + page_size).min(total_records))
+                .map(|index| {
+                    serde_json::json!({
+                        "request_id": format!("trc-{index:05}"),
+                        "actual_cost": 0.5,
+                        "total_cost": 1.0,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                200,
+                serde_json::json!({
+                    "code": 0,
+                    "data": { "items": items, "total": total_records }
+                })
+                .to_string(),
+            )
+        });
+
+        let outcome = run_sync(&storage, origin.as_str(), api_id);
+        join.join().expect("join mock server");
+
+        // 中文注释：12 条记录全部回填，缺口为 0。
+        let pending = total_records as i64 - count_backfilled(&storage, api_id);
+        assert_eq!(pending, 0, "all records should be backfilled");
+        assert_eq!(outcome.newly_filled, total_records);
+
+        if let Some(value) = previous_db_path {
+            std::env::set_var("CODEXMANAGER_DB_PATH", value);
+        } else {
+            std::env::remove_var("CODEXMANAGER_DB_PATH");
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// 复现 429 静默失败：首请求被限流后应退避重试并最终补齐，而不是整轮放弃。
+    #[test]
+    fn usage_sync_retries_after_rate_limit_and_still_backfills() {
+        let _guard = crate::test_env_guard();
+        let db_path = unique_temp_db_path();
+        let previous_db_path = std::env::var("CODEXMANAGER_DB_PATH").ok();
+        std::env::set_var("CODEXMANAGER_DB_PATH", &db_path);
+
+        let storage = Storage::open(&db_path).expect("open storage");
+        storage.init().expect("init schema");
+        let api_id = "agg-429";
+        let total_records = 4usize;
+        seed_request_logs(&storage, api_id, total_records);
+
+        let (tx, rx) = mpsc::channel();
+        let (origin, join) = spawn_usage_server(move |request| {
+            let url = request.url().to_string();
+            let page = url
+                .split("page=")
+                .nth(1)
+                .and_then(|rest| rest.split('&').next())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1);
+            let _ = tx.send(page);
+            if page == 1 {
+                // 中文注释：第 1 页首次访问返回 429，重试应能成功。
+                static FIRST: std::sync::OnceLock<std::sync::Mutex<bool>> =
+                    std::sync::OnceLock::new();
+                let flag = FIRST.get_or_init(|| std::sync::Mutex::new(true));
+                let mut guard = flag.lock().expect("lock");
+                if *guard {
+                    *guard = false;
+                    return (429, r#"{"code":429,"message":"rate limited"}"#.to_string());
+                }
+            }
+            let items = (0..total_records)
+                .map(|index| {
+                    serde_json::json!({
+                        "request_id": format!("trc-{index:05}"),
+                        "actual_cost": 0.25,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                200,
+                serde_json::json!({ "code": 0, "data": { "items": items, "total": total_records } })
+                    .to_string(),
+            )
+        });
+
+        let outcome = run_sync(&storage, origin.as_str(), api_id);
+        join.join().expect("join mock server");
+
+        let attempts = rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            attempts.len() >= 2,
+            "page 1 should be retried after 429, saw {attempts:?}"
+        );
+        assert_eq!(outcome.newly_filled, total_records);
+        let pending = total_records as i64 - count_backfilled(&storage, api_id);
+        assert_eq!(pending, 0);
+
+        if let Some(value) = previous_db_path {
+            std::env::set_var("CODEXMANAGER_DB_PATH", value);
+        } else {
+            std::env::remove_var("CODEXMANAGER_DB_PATH");
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// 追平终止条件：已同步过的区域再次翻到时必须停下，不能无限翻页。
+    #[test]
+    fn usage_sync_stops_once_it_reaches_already_synced_records() {
+        let _guard = crate::test_env_guard();
+        let db_path = unique_temp_db_path();
+        let previous_db_path = std::env::var("CODEXMANAGER_DB_PATH").ok();
+        std::env::set_var("CODEXMANAGER_DB_PATH", &db_path);
+
+        let storage = Storage::open(&db_path).expect("open storage");
+        storage.init().expect("init schema");
+        let api_id = "agg-repeat";
+        let total_records = 6usize;
+        seed_request_logs(&storage, api_id, total_records);
+
+        // 中文注释：上游每次都返回全量且无 total，第 2 轮起不会再补上新成本，应及时停止。
+        let (origin, join) = spawn_usage_server(move |_request| {
+            let items = (0..total_records)
+                .map(|index| {
+                    serde_json::json!({
+                        "request_id": format!("trc-{index:05}"),
+                        "actual_cost": 0.1,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (200, serde_json::json!({ "code": 0, "data": { "items": items } }).to_string())
+        });
+
+        let first = run_sync(&storage, origin.as_str(), api_id);
+        assert_eq!(first.newly_filled, total_records);
+        let second = run_sync(&storage, origin.as_str(), api_id);
+        join.join().expect("join mock server");
+
+        // 中文注释：第二轮没有新成本可补，缺口为 0 时必须停下，而不是把 MAX_PAGES 翻满。
+        assert_eq!(second.newly_filled, 0);
+        assert!(
+            second.pages <= SUB2API_USAGE_IDLE_PAGE_LIMIT,
+            "should stop once the local gap is closed, paged {} times",
+            second.pages
+        );
+        let pending = total_records as i64 - count_backfilled(&storage, api_id);
+        assert_eq!(pending, 0);
+
+        if let Some(value) = previous_db_path {
+            std::env::set_var("CODEXMANAGER_DB_PATH", value);
+        } else {
+            std::env::remove_var("CODEXMANAGER_DB_PATH");
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// 确定性失败（4xx）不能退避重试，否则只会白白占用上游 Heavy 限流配额。
+    #[test]
+    fn usage_sync_does_not_retry_deterministic_client_errors() {
+        let _guard = crate::test_env_guard();
+        let db_path = unique_temp_db_path();
+        let previous_db_path = std::env::var("CODEXMANAGER_DB_PATH").ok();
+        std::env::set_var("CODEXMANAGER_DB_PATH", &db_path);
+
+        let storage = Storage::open(&db_path).expect("open storage");
+        storage.init().expect("init schema");
+        let api_id = "agg-403";
+        seed_request_logs(&storage, api_id, 2);
+
+        let (tx, rx) = mpsc::channel();
+        let (origin, join) = spawn_usage_server(move |_request| {
+            let _ = tx.send(());
+            (403, r#"{"code":403,"message":"forbidden"}"#.to_string())
+        });
+
+        let result = sync_usage_pages_result(&storage, origin.as_str(), api_id);
+        join.join().expect("join mock server");
+
+        assert!(result.is_err(), "403 should surface as an error");
+        let attempts = rx.try_iter().count();
+        assert_eq!(attempts, 1, "403 must not be retried, saw {attempts} attempts");
+
+        if let Some(value) = previous_db_path {
+            std::env::set_var("CODEXMANAGER_DB_PATH", value);
+        } else {
+            std::env::remove_var("CODEXMANAGER_DB_PATH");
+        }
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use codexmanager_core::storage::{
     now_ts, Account, AggregateApi, AggregateModelMapping, ApiKey, Event, RequestLog,
-    RequestTokenStat, Storage, Token, UsageSnapshotRecord,
+    RequestTokenStat, Storage, Sub2ApiUsageUpdate, Token, UsageSnapshotRecord,
 };
 
 /// 函数 `storage_can_insert_account_and_token`
@@ -2402,4 +2402,127 @@ fn sub2api_accounts_stay_ordered_by_created_at_after_sync() {
     assert_eq!(accounts[1].refresh_token.as_deref(), Some("rotated-refresh"));
     assert_eq!(accounts[1].token_expires_at, Some(now + 7200));
     assert_eq!(accounts[0].user_agent.as_deref(), Some("TestAgent/1.0"));
+}
+
+#[test]
+fn sub2api_usage_batch_backfill_matches_every_record() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage.init().expect("init schema");
+    let created_at = now_ts();
+
+    for index in 0..5 {
+        storage
+            .insert_request_log(&RequestLog {
+                trace_id: Some(format!("trc-batch-{index}")),
+                aggregate_api_id: Some("agg-batch".to_string()),
+                key_id: Some("gk_batch".to_string()),
+                request_path: "/v1/responses".to_string(),
+                method: "POST".to_string(),
+                created_at: created_at + index as i64,
+                ..Default::default()
+            })
+            .expect("insert request log");
+    }
+
+    let updates = (0..5)
+        .map(|index| Sub2ApiUsageUpdate {
+            trace_id: format!("trc-batch-{index}"),
+            actual_cost: Some(0.1 * (index as f64 + 1.0)),
+            total_cost: Some(0.2),
+            duration_ms: Some(100),
+            first_response_ms: Some(20),
+            synced_at: created_at,
+        })
+        .collect::<Vec<_>>();
+
+    let matched = storage
+        .update_request_log_sub2api_usage_batch("agg-batch", updates.as_slice())
+        .expect("batch backfill");
+    assert_eq!(matched.matched, 5);
+    assert_eq!(matched.newly_filled, 5);
+
+    let summary = storage
+        .summarize_request_log_upstream_actual_cost_by_key(created_at - 1, created_at + 10)
+        .expect("summarize by key");
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].request_count, 5);
+    assert!((summary[0].actual_cost - 1.5).abs() < 1e-9);
+}
+
+/// 批量回填必须逐条提交事务：整页共用一个事务会在 WAL 下长时间持有写锁，
+/// 网关写请求日志等不到锁就会失败（曾导致线上数据库持续被锁）。
+#[test]
+fn sub2api_usage_batch_backfill_is_idempotent_on_repeated_sync() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage.init().expect("init schema");
+    let created_at = now_ts();
+
+    let request_log_id = storage
+        .insert_request_log(&RequestLog {
+            trace_id: Some("trc-repeat".to_string()),
+            aggregate_api_id: Some("agg-repeat".to_string()),
+            key_id: Some("gk_repeat".to_string()),
+            request_path: "/v1/responses".to_string(),
+            method: "POST".to_string(),
+            created_at,
+            ..Default::default()
+        })
+        .expect("insert request log");
+    storage
+        .insert_request_token_stat(&RequestTokenStat {
+            request_log_id,
+            key_id: Some("gk_repeat".to_string()),
+            account_id: Some("acc-repeat".to_string()),
+            model: Some("gpt-5.3-codex".to_string()),
+            input_tokens: None,
+            cached_input_tokens: None,
+            output_tokens: Some(10),
+            total_tokens: Some(10),
+            reasoning_output_tokens: None,
+            created_at,
+        })
+        .expect("insert token stat");
+
+    let update = Sub2ApiUsageUpdate {
+        trace_id: "trc-repeat".to_string(),
+        actual_cost: Some(0.4),
+        total_cost: None,
+        duration_ms: None,
+        first_response_ms: None,
+        synced_at: created_at,
+    };
+    for _ in 0..3 {
+        storage
+            .update_request_log_sub2api_usage_batch("agg-repeat", std::slice::from_ref(&update))
+            .expect("batch backfill");
+    }
+
+    // 中文注释：重复同步只按差额累加一次，不能把日统计表刷成多倍。
+    let summary = storage
+        .summarize_request_token_stats_by_key(created_at - 1, created_at + 1)
+        .expect("summarize by key");
+    assert_eq!(summary.len(), 1);
+    assert!((summary[0].actual_cost_usd - 0.4).abs() < 1e-9);
+}
+
+#[test]
+fn usage_sync_status_is_persisted_without_credential_row() {
+    let storage = Storage::open_in_memory().expect("open in memory");
+    storage.init().expect("init schema");
+
+    // 中文注释：绑定 Sub2API 账号的供应商没有凭证行，状态必须仍能查到，否则 429 之类失败完全静默。
+    storage
+        .record_aggregate_api_usage_sync_status("agg-status", "failed", Some("HTTP 429"))
+        .expect("record status");
+
+    let statuses = storage
+        .list_aggregate_api_usage_sync_statuses()
+        .expect("list statuses");
+    let status = statuses
+        .iter()
+        .find(|item| item.aggregate_api_id == "agg-status")
+        .expect("status row");
+    assert_eq!(status.last_sync_status.as_deref(), Some("failed"));
+    assert_eq!(status.last_sync_error.as_deref(), Some("HTTP 429"));
+    assert!(status.last_sync_at.is_some());
 }

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use super::{
     now_ts, AggregateApi, AggregateApiDailyUsage, AggregateApiUsageCredential,
-    AggregateApiUsageSyncStatus, AggregateModelMapping, Storage, Sub2ApiAccount,
-    Sub2ApiAccountSummary,
+    AggregateApiUsageSyncCursor, AggregateApiUsageSyncStatus, AggregateModelMapping, Storage,
+    Sub2ApiAccount, Sub2ApiAccountSummary,
 };
 
 const AGGREGATE_API_SELECT_SQL: &str = "SELECT
@@ -374,6 +374,14 @@ impl Storage {
     pub fn delete_aggregate_api(&self, api_id: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM aggregate_api_usage_credentials WHERE aggregate_api_id = ?1",
+            [api_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM aggregate_api_usage_sync_status WHERE aggregate_api_id = ?1",
+            [api_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM aggregate_api_usage_sync_cursors WHERE aggregate_api_id = ?1",
             [api_id],
         )?;
         self.conn.execute(
@@ -950,8 +958,115 @@ impl Storage {
              ON aggregate_api_daily_usage(usage_date DESC, aggregate_api_id)",
             [],
         )?;
+        // 中文注释：逐条回填断点单独落库；凭证表在生产环境为空，写在那里等于状态不可观测。
+        // 不加外键：同步状态要能独立写入与保留，供应商删除时由 delete_aggregate_api 显式清理。
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS aggregate_api_usage_sync_status (
+                aggregate_api_id TEXT PRIMARY KEY,
+                last_sync_at INTEGER,
+                last_sync_status TEXT,
+                last_sync_error TEXT,
+                updated_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS aggregate_api_usage_sync_cursors (
+                aggregate_api_id TEXT PRIMARY KEY,
+                window_start_date TEXT NOT NULL,
+                window_end_date TEXT NOT NULL,
+                last_recorded_at INTEGER,
+                pages_synced INTEGER NOT NULL DEFAULT 0,
+                records_synced INTEGER NOT NULL DEFAULT 0,
+                completed_at INTEGER,
+                updated_at INTEGER NOT NULL
+            )",
+            [],
+        )?;
         Ok(())
     }
+
+    pub fn find_aggregate_api_usage_sync_cursor(
+        &self,
+        api_id: &str,
+    ) -> Result<Option<AggregateApiUsageSyncCursor>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT aggregate_api_id, window_start_date, window_end_date, last_recorded_at,
+                    pages_synced, records_synced, completed_at, updated_at
+             FROM aggregate_api_usage_sync_cursors
+             WHERE aggregate_api_id = ?1
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query([api_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(AggregateApiUsageSyncCursor {
+                aggregate_api_id: row.get(0)?,
+                window_start_date: row.get(1)?,
+                window_end_date: row.get(2)?,
+                last_recorded_at: row.get(3)?,
+                pages_synced: row.get(4)?,
+                records_synced: row.get(5)?,
+                completed_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn upsert_aggregate_api_usage_sync_cursor(
+        &self,
+        cursor: &AggregateApiUsageSyncCursor,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO aggregate_api_usage_sync_cursors (
+                aggregate_api_id, window_start_date, window_end_date, last_recorded_at,
+                pages_synced, records_synced, completed_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(aggregate_api_id) DO UPDATE SET
+                window_start_date = excluded.window_start_date,
+                window_end_date = excluded.window_end_date,
+                last_recorded_at = excluded.last_recorded_at,
+                pages_synced = excluded.pages_synced,
+                records_synced = excluded.records_synced,
+                completed_at = excluded.completed_at,
+                updated_at = excluded.updated_at",
+            params![
+                &cursor.aggregate_api_id,
+                &cursor.window_start_date,
+                &cursor.window_end_date,
+                cursor.last_recorded_at,
+                cursor.pages_synced,
+                cursor.records_synced,
+                cursor.completed_at,
+                cursor.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 逐条同步状态写入独立表，凭证表不存在行时也要落库，保证 429 等失败可观测。
+    pub fn record_aggregate_api_usage_sync_status(
+        &self,
+        api_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let now = now_ts();
+        self.conn.execute(
+            "INSERT INTO aggregate_api_usage_sync_status (
+                aggregate_api_id, last_sync_at, last_sync_status, last_sync_error, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?2)
+             ON CONFLICT(aggregate_api_id) DO UPDATE SET
+                last_sync_at = excluded.last_sync_at,
+                last_sync_status = excluded.last_sync_status,
+                last_sync_error = excluded.last_sync_error,
+                updated_at = excluded.updated_at",
+            params![api_id, now, status, error],
+        )?;
+        Ok(())
+    }
+
 
     pub fn find_aggregate_api_usage_credential_by_id(
         &self,
@@ -998,6 +1113,37 @@ impl Storage {
                 last_sync_status: row.get(2)?,
                 last_sync_error: row.get(3)?,
             });
+        }
+        // 中文注释：绑定 Sub2API 账号的供应商没有凭证行，同步状态写在独立表里，这里合并后统一对外。
+        let mut state_stmt = self.conn.prepare(
+            "SELECT aggregate_api_id, last_sync_at, last_sync_status, last_sync_error
+             FROM aggregate_api_usage_sync_status",
+        )?;
+        let mut state_rows = state_stmt.query([])?;
+        while let Some(row) = state_rows.next()? {
+            let aggregate_api_id: String = row.get(0)?;
+            let last_sync_at: Option<i64> = row.get(1)?;
+            let last_sync_status: Option<String> = row.get(2)?;
+            let last_sync_error: Option<String> = row.get(3)?;
+            match items
+                .iter_mut()
+                .find(|item| item.aggregate_api_id == aggregate_api_id)
+            {
+                Some(existing) => {
+                    if last_sync_at >= existing.last_sync_at {
+                        existing.last_sync_at = last_sync_at;
+                        existing.last_sync_status = last_sync_status;
+                        existing.last_sync_error = last_sync_error;
+                    }
+                }
+                None => items.push(AggregateApiUsageSyncStatus {
+                    aggregate_api_id,
+                    configured: true,
+                    last_sync_at,
+                    last_sync_status,
+                    last_sync_error,
+                }),
+            }
         }
         Ok(items)
     }

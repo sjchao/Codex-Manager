@@ -964,6 +964,8 @@ pub(in super::super) fn proxy_aggregate_request(
     for (candidate_idx, candidate) in aggregate_api_candidates.into_iter().enumerate() {
         attempted_aggregate_api_ids.push(candidate.id.clone());
         last_attempt_aggregate_api_id = Some(candidate.id.clone());
+        // 中文注释：换供应商后不能再带上一家的响应头 ID，否则该 ID 会被记到另一家供应商名下。
+        last_attempt_upstream_client_request_id = None;
         let candidate_supplier_name = candidate.supplier_name.clone();
         let candidate_url = candidate.url.clone();
         let secrets = storage
@@ -1118,6 +1120,8 @@ pub(in super::super) fn proxy_aggregate_request(
             else {
                 continue;
             };
+            // 中文注释：每次尝试开始先清空，避免 send() 超时/连接失败时沿用上一次尝试的响应头 ID 造成串号。
+            last_attempt_upstream_client_request_id = None;
 
             let mut url = match build_upstream_url(candidate_url.as_str(), effective_path.as_str()) {
                 Ok(url) => url,
